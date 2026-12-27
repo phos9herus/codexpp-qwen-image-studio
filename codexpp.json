@@ -1,0 +1,229 @@
+{
+  "id": "qwen-image-studio",
+  "engines": {
+    "codexpp": 1
+  },
+  "name": "Qwen Image Studio",
+  "version": "1.0.20",
+  "description": "在 Codex 输入框的“+”菜单中按步骤配置 Qwen-Image 模型、生成功能与参数，管理参考图，并通过 DashScope 同步接口生图或编辑图像。",
+  "renderer": [
+    "renderer.js"
+  ],
+  "permissions": {
+    "routes": []
+  },
+  "config": {
+    "apiKey": {
+      "type": "string",
+      "secret": true,
+      "title": {
+        "zh": "百炼 API Key",
+        "en": "Model Studio API Key"
+      },
+      "description": {
+        "zh": "DashScope / 阿里云百炼 API Key。只由拓展后台读取，请勿发到对话中。",
+        "en": "DashScope API key. Read only by the extension backend."
+      }
+    },
+    "region": {
+      "type": "select",
+      "default": "cn-beijing",
+      "title": {
+        "zh": "地域",
+        "en": "Region"
+      },
+      "options": [
+        {
+          "value": "cn-beijing",
+          "label": "华北2（北京）"
+        },
+        {
+          "value": "ap-southeast-1",
+          "label": "新加坡"
+        }
+      ],
+      "description": {
+        "zh": "地域必须与 API Key 和模型开通地域一致。",
+        "en": "Region must match the API key and enabled model region."
+      }
+    },
+    "workspaceId": {
+      "type": "string",
+      "default": "",
+      "title": {
+        "zh": "业务空间 ID（可选）",
+        "en": "Workspace ID (optional)"
+      },
+      "description": {
+        "zh": "支持纯业务空间 ID 或完整的阿里云百炼官方 Base URL。",
+        "en": "Accepts a workspace ID or a full official Base URL."
+      }
+    },
+    "endpoint": {
+      "type": "string",
+      "default": "",
+      "title": {
+        "zh": "自定义 Endpoint（可选）",
+        "en": "Custom endpoint (optional)"
+      },
+      "description": {
+        "zh": "完整 HTTPS 同步接口地址。填写后优先于地域和业务空间 ID 设置。",
+        "en": "Full HTTPS synchronous endpoint. Overrides region and workspace ID."
+      }
+    },
+    "downloadDirectory": {
+      "type": "string",
+      "default": "",
+      "title": {
+        "zh": "下载位置",
+        "en": "Download location"
+      },
+      "description": {
+        "zh": "图片下载到的绝对文件夹路径。留空时保存到系统 Downloads 文件夹；文件夹不存在时会自动创建。",
+        "en": "Absolute folder for downloaded images. Empty uses the system Downloads folder."
+      }
+    },
+    "timeoutSeconds": {
+      "type": "number",
+      "default": 300,
+      "min": 30,
+      "max": 600,
+      "title": {
+        "zh": "同步请求超时（秒）",
+        "en": "Synchronous request timeout (seconds)"
+      },
+      "description": {
+        "zh": "DashScope 同步调用最长等待时间；超时后会取消等待。",
+        "en": "Maximum wait for the synchronous DashScope request."
+      }
+    }
+  },
+  "backend": {
+    "script": "backend/main.mjs",
+    "http": false,
+    "provides": [
+      "qwenImageDraft"
+    ]
+  },
+  "author": "Codex++",
+  "keywords": [
+    "Qwen Image",
+    "DashScope",
+    "文生图",
+    "图像编辑",
+    "阿里云百炼",
+    "参考图"
+  ],
+  "preview": "assets/preview.png",
+  "screenshots": [
+    "assets/preview.png"
+  ],
+  "tools": [
+    {
+      "name": "prepare_draft",
+      "description": "当用户用自然语言要求生成或编辑图片，并且希望由 AI 代填 Qwen Image 模型、功能、提示词或生成参数时调用。此工具只准备并校验草稿，不会直接发起计费生成；它会在当前 Codex 会话显示确认消息框，由用户选择“直接生成”或“查看并修改”。若用户只要求查询生成记录，不要调用此工具。引用本地参考图时，references 必须是绝对文件路径或图片 Data URL。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "modelId": {
+            "type": "string",
+            "enum": [
+              "qwen-image-3.0-pro",
+              "qwen-image-3.0",
+              "qwen-image-2.1-pro",
+              "qwen-image-2.1-turbo",
+              "qwen-image-2.0-pro",
+              "qwen-image-2.0"
+            ],
+            "description": "Qwen Image 模型 ID。未指定时默认 qwen-image-2.1-pro。"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "text-to-image",
+              "image-edit"
+            ],
+            "description": "text-to-image 为文生图；image-edit 为图生图/图像编辑。未指定时根据是否提供参考图推断。"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "完整的生成提示词或图像编辑指令。"
+          },
+          "sizePreset": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "1:1-1024",
+              "1:1-2048",
+              "16:9-2k",
+              "9:16-2k",
+              "4:3-2k",
+              "3:4-2k",
+              "16:9-hd",
+              "9:16-hd",
+              "custom"
+            ],
+            "description": "输出尺寸预设。使用 custom 时同时提供 width 和 height。"
+          },
+          "width": {
+            "type": "integer",
+            "description": "自定义输出宽度（像素）；同时需要 height。"
+          },
+          "height": {
+            "type": "integer",
+            "description": "自定义输出高度（像素）；同时需要 width。"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6,
+            "description": "生成图片数量，1 到 6。"
+          },
+          "promptExtend": {
+            "type": "boolean",
+            "description": "是否开启提示词智能改写，默认 true。"
+          },
+          "promptExtendMode": {
+            "type": "string",
+            "enum": [
+              "direct",
+              "agent"
+            ],
+            "description": "提示词改写模式。agent 仅支持具备该能力的模型和文生图。"
+          },
+          "enableThinking": {
+            "type": "boolean",
+            "description": "是否开启思考模式；仅部分模型且在 promptExtend=true 时可用。"
+          },
+          "negativePrompt": {
+            "type": "string",
+            "description": "反向提示词；仅 Qwen Image 2.0 / 3.0 支持。"
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "可选随机种子。"
+          },
+          "watermark": {
+            "type": "boolean",
+            "description": "是否添加 AI 生成水印，默认 false。"
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "图像编辑参考图列表。每项为绝对文件路径或图片 Data URL；顺序对应提示词中的图1、图2。"
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      },
+      "script": "tools/prepare-draft.mjs",
+      "timeout": 30
+    }
+  ],
+  "repository": "phos9herus/codexpp-qwen-image-studio"
+}
