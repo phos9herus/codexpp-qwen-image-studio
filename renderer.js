@@ -108,6 +108,11 @@ codexPlus.extension((ctx) => {
     "image/webp",
     "image/gif",
   ]);
+  const MASK_IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|bmp)$/i;
+  const MASK_MAX_FILE_BYTES = 50 * 1024 * 1024;
+  const MASK_MAX_PIXELS = 50_000_000;
+  const MASK_HISTORY_LIMIT = 20;
+  const MASK_OVERLAY_ALPHA = 0.58;
   const RESULT_DOWNLOAD_TTL_MS = 24 * 60 * 60 * 1000;
   const CONVERSATION_RESULTS_STORAGE_KEY = "conversationResults";
   let savedDraft = ctx.storage.get("draft", {});
@@ -174,11 +179,55 @@ codexPlus.extension((ctx) => {
   imageViewer.setAttribute("aria-label", "图片预览");
   imageViewer.hidden = true;
   document.body.append(imageViewer);
+  const maskEditor = owned(document.createElement("section"));
+  maskEditor.id = `codex-plus-ext-${EXT_ID}-mask-editor`;
+  maskEditor.className = "qi-mask-editor";
+  maskEditor.setAttribute("role", "dialog");
+  maskEditor.setAttribute("aria-modal", "true");
+  maskEditor.setAttribute("aria-label", "蒙版创建");
+  maskEditor.hidden = true;
+  document.body.append(maskEditor);
   let viewerZoom = 1;
   let viewerPanX = 0;
   let viewerPanY = 0;
   let viewerCaptionBase = "";
   let viewerActiveImage = null;
+  let maskFileInput = null;
+  let maskEmptyView = null;
+  let maskWorkspace = null;
+  let maskStage = null;
+  let maskEditorCanvas = null;
+  let maskCursor = null;
+  let maskFileNameLabel = null;
+  let maskDimensionsLabel = null;
+  let maskStatusLabel = null;
+  let maskBrushRange = null;
+  let maskEraserRange = null;
+  let maskBrushValue = null;
+  let maskEraserValue = null;
+  let maskBrushModeButton = null;
+  let maskEraserModeButton = null;
+  let maskUndoButton = null;
+  let maskRedoButton = null;
+  let maskClearButton = null;
+  let maskDownloadButton = null;
+  let maskSourceCanvas = null;
+  let maskBitmapCanvas = null;
+  let maskSourceContext = null;
+  let maskBitmapContext = null;
+  let maskEditorContext = null;
+  let maskImageName = "";
+  let maskImageWidth = 0;
+  let maskImageHeight = 0;
+  let maskTool = "brush";
+  let maskBrushSize = 48;
+  let maskEraserSize = 72;
+  let maskStroke = null;
+  let maskHistoryBusy = false;
+  let maskDownloadBusy = false;
+  let maskLoadToken = 0;
+  const maskUndoStack = [];
+  const maskRedoStack = [];
 
   const slotContainers = new Set();
   const slotTurnKeys = new WeakMap();
@@ -224,6 +273,16 @@ codexPlus.extension((ctx) => {
         "M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3ZM14 8l2 2M5 17l2 2",
       image:
         "M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-13Zm0 11 4.5-4.5 3.3 3.3 2.2-2.2 6 6M8.5 9a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z",
+      mask:
+        "M4 5h7v7H4V5Zm9 0h7v7h-7V5ZM4 14h7v5H4v-5Zm9 0h7v5h-7v-5ZM8.5 6.5h1M15 6.5h1v2h-1v-2ZM8.5 16.5h1v1h-1v-1Zm6.5 0h1v1h-1v-1Z",
+      brush:
+        "m15.5 4 4.5 4.5-9.5 9.5H5v-5.5L15.5 4Zm-8 8 4 4M5 20h14",
+      eraser:
+        "m4.5 14.5 8-8a2 2 0 0 1 2.8 0l2.2 2.2a2 2 0 0 1 0 2.8L10 18H7l-2.5-3.5ZM11 18l3-3",
+      undo: "M8 7 4 11l4 4M5 11h8a6 6 0 0 1 6 6",
+      redo: "m16 7 4 4-4 4m3-4h-8a6 6 0 0 0-6 6",
+      trash: "M5 7h14M9 7V4h6v3m-8 0 1 13h8l1-13M10 10v6m4-6v6",
+      upload: "M12 16V4m0 0-4 4m4-4 4 4M5 15v5h14v-5",
       text: "M5 6h14M12 6v13M8 19h8",
       wand:
         "m4 20 3-1 9-9m0 0 3-3-3-3-3 3 3 3ZM5 5v3M3.5 6.5h3M17 15v4M15 17h4",
@@ -473,12 +532,13 @@ codexPlus.extension((ctx) => {
       .qi-badge { padding:2px 6px; border-radius:999px; background:color-mix(in srgb,var(--qi-accent) 16%,transparent); color:color-mix(in srgb,var(--qi-accent) 80%,var(--qi-text)); font-size:10px; font-weight:650; }
       .qi-choice-desc { margin-top:5px; color:var(--qi-muted); font-size:11.5px; }
       .qi-choice-meta { margin-top:7px; color:var(--qi-muted); font-size:10.5px; }
-      .qi-home-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:16px; }
+      .qi-home-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; margin-top:16px; }
       .qi-home-choice { min-height:148px; display:grid; grid-template-columns:42px minmax(0,1fr) 24px; align-items:center; gap:12px; padding:16px; text-align:left; border:1px solid var(--qi-border); border-radius:15px; background:color-mix(in srgb,var(--qi-text) 3%,transparent); transition:border-color .16s ease,background .16s ease,transform .16s ease; }
       .qi-home-choice:hover { transform:translateY(-1px); border-color:color-mix(in srgb,var(--qi-accent) 58%,var(--qi-border)); background:color-mix(in srgb,var(--qi-accent) 8%,transparent); }
       .qi-home-choice.is-primary { border-color:color-mix(in srgb,var(--qi-accent) 38%,var(--qi-border)); background:linear-gradient(145deg,color-mix(in srgb,var(--qi-accent) 13%,transparent),color-mix(in srgb,var(--qi-accent-2) 8%,transparent)); }
       .qi-home-choice-icon { width:42px; height:42px; display:grid; place-items:center; color:#fff; border-radius:12px; background:linear-gradient(135deg,var(--qi-accent),var(--qi-accent-2)); }
       .qi-home-choice-icon.is-history { background:color-mix(in srgb,var(--qi-text) 12%,transparent); color:var(--qi-text); }
+      .qi-home-choice-icon.is-mask { background:linear-gradient(135deg,#22bfa4,#2689d9); }
       .qi-home-choice-icon svg { width:22px; height:22px; }
       .qi-home-choice-copy { min-width:0; display:grid; gap:5px; }
       .qi-home-choice-copy strong { font-size:15px; }
@@ -582,6 +642,13 @@ codexPlus.extension((ctx) => {
       .qi-result > .qi-download-url { margin:0 8px 8px; }
       .qi-result-summary { margin-top:12px; padding:10px; border-radius:11px; background:var(--qi-subtle); color:var(--qi-muted); font-size:11px; }
       .qi-result-summary strong { display:block; margin-bottom:3px; color:var(--qi-text); }
+      .qi-result-prompts { display:grid; gap:10px; margin-top:12px; }
+      .qi-result-prompt { padding:11px 12px; border:1px solid var(--qi-border); border-radius:12px; background:color-mix(in srgb,var(--qi-text) 2.5%,transparent); }
+      .qi-result-prompt-head { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+      .qi-result-prompt-head strong { flex:1; font-size:12px; }
+      .qi-result-prompt-copy { height:27px; padding:0 8px; font-size:10.5px; }
+      .qi-result-prompt-copy svg { width:13px; height:13px; }
+      .qi-result-prompt-text { color:var(--qi-text); font-size:11.5px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
       .qi-thread-card {
         --qi-accent:#4f8cff;
         --qi-accent-2:#7c5cff;
@@ -633,6 +700,78 @@ codexPlus.extension((ctx) => {
       .qi-viewer-close:hover { background:rgba(48,51,62,.92); }
       .qi-viewer-close svg { width:19px; height:19px; }
       .qi-viewer-caption { position:fixed; left:50%; bottom:14px; transform:translateX(-50%); padding:5px 10px; border-radius:999px; color:rgba(255,255,255,.72); background:rgba(10,12,18,.58); font:11px/1.2 ui-sans-serif,system-ui,sans-serif; }
+      .qi-mask-editor {
+        --qi-accent:#4f8cff;
+        --qi-accent-2:#7c5cff;
+        --qi-success:#29b77a;
+        --qi-danger:#e35d6a;
+        --qi-surface:color-mix(in srgb,var(--codex-plus-bg-elevated,#202124) 96%,transparent);
+        --qi-surface-solid:var(--codex-plus-bg-elevated,#202124);
+        --qi-text:var(--codex-plus-text,#f2f3f5);
+        --qi-muted:color-mix(in srgb,var(--qi-text) 62%,transparent);
+        --qi-border:var(--codex-plus-border,rgba(255,255,255,.13));
+        --qi-subtle:color-mix(in srgb,var(--qi-text) 7%,transparent);
+        position:fixed;
+        inset:0;
+        z-index:2150;
+        display:flex;
+        flex-direction:column;
+        gap:13px;
+        padding:72px 24px 24px;
+        color:var(--qi-text);
+        background:rgba(5,7,12,.94);
+        backdrop-filter:blur(18px) saturate(1.15);
+        -webkit-app-region:no-drag;
+        font:13px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+      }
+      .qi-mask-editor[hidden] { display:none !important; }
+      .qi-mask-editor *, .qi-mask-editor *::before, .qi-mask-editor *::after { box-sizing:border-box; }
+      .qi-mask-editor button, .qi-mask-editor input { font:inherit; color:inherit; }
+      .qi-mask-editor button { cursor:pointer; }
+      .qi-mask-editor button:disabled { cursor:not-allowed; opacity:.45; }
+      .qi-mask-editor svg { width:18px; height:18px; flex:0 0 auto; }
+      .qi-mask-editor.is-dragging .qi-mask-main { outline:2px solid var(--qi-accent); outline-offset:-2px; }
+      .qi-mask-header { width:100%; max-width:1580px; margin:0 auto; display:flex; align-items:center; gap:12px; padding:11px 13px; border:1px solid var(--qi-border); border-radius:16px; background:var(--qi-surface); box-shadow:0 12px 38px rgba(0,0,0,.28); }
+      .qi-mask-brand { width:36px; height:36px; display:grid; place-items:center; color:#fff; border-radius:11px; background:linear-gradient(135deg,var(--qi-accent),var(--qi-accent-2)); box-shadow:0 7px 20px color-mix(in srgb,var(--qi-accent) 34%,transparent); }
+      .qi-mask-title { font-size:14px; font-weight:680; }
+      .qi-mask-subtitle { margin-top:2px; color:var(--qi-muted); font-size:11px; }
+      .qi-mask-main { width:100%; max-width:1580px; min-height:0; flex:1; margin:0 auto; border-radius:18px; }
+      .qi-mask-empty { height:100%; min-height:360px; display:grid; place-items:center; align-content:center; gap:10px; padding:40px; text-align:center; border:1px dashed color-mix(in srgb,var(--qi-text) 24%,transparent); border-radius:18px; background:var(--qi-surface); }
+      .qi-mask-empty-icon { width:58px; height:58px; display:grid; place-items:center; color:#fff; border-radius:17px; background:linear-gradient(135deg,var(--qi-accent),var(--qi-accent-2)); }
+      .qi-mask-empty-icon svg { width:30px; height:30px; }
+      .qi-mask-empty h2 { margin:3px 0 0; font-size:18px; }
+      .qi-mask-empty p { max-width:500px; margin:0; color:var(--qi-muted); font-size:12px; line-height:1.65; }
+      .qi-mask-empty .qi-button { height:38px; margin-top:4px; padding:0 15px; }
+      .qi-mask-empty-note { color:var(--qi-muted); font-size:10.5px; }
+      .qi-mask-workspace { height:100%; min-height:0; display:grid; grid-template-columns:minmax(0,1fr) 278px; gap:13px; }
+      .qi-mask-workspace[hidden] { display:none !important; }
+      .qi-mask-stage { position:relative; min-width:0; min-height:0; display:grid; place-items:center; overflow:hidden; border:1px solid var(--qi-border); border-radius:18px; background:linear-gradient(45deg,#080b12 25%,#0c101a 25% 50%,#080b12 50% 75%,#0c101a 75%); background-size:24px 24px; box-shadow:inset 0 0 0 1px rgba(255,255,255,.025); }
+      .qi-mask-editor-canvas { display:block; max-width:none; max-height:none; border-radius:3px; background:#000; box-shadow:0 12px 46px rgba(0,0,0,.48); cursor:none; touch-action:none; user-select:none; -webkit-user-drag:none; }
+      .qi-mask-cursor { position:absolute; left:0; top:0; width:24px; height:24px; transform:translate(-50%,-50%); border:1.5px solid #fff; border-radius:50%; box-shadow:0 0 0 1px rgba(0,0,0,.9),inset 0 0 0 1px rgba(0,0,0,.48); pointer-events:none; z-index:4; }
+      .qi-mask-cursor.is-eraser { border-color:#74a2ff; border-style:dashed; }
+      .qi-mask-cursor[hidden] { display:none !important; }
+      .qi-mask-stage-badge { position:absolute; left:11px; top:11px; z-index:3; padding:5px 8px; border:1px solid rgba(255,255,255,.13); border-radius:8px; color:rgba(255,255,255,.72); background:rgba(8,10,16,.68); font-size:10.5px; backdrop-filter:blur(10px); pointer-events:none; }
+      .qi-mask-side { min-height:0; overflow:auto; display:flex; flex-direction:column; gap:14px; padding:14px; border:1px solid var(--qi-border); border-radius:18px; background:var(--qi-surface); box-shadow:0 12px 38px rgba(0,0,0,.23); scrollbar-width:thin; }
+      .qi-mask-side-section { display:grid; gap:8px; }
+      .qi-mask-side-title { color:var(--qi-muted); font-size:10.5px; font-weight:700; letter-spacing:.05em; text-transform:uppercase; }
+      .qi-mask-file { display:grid; gap:4px; padding:10px; border:1px solid var(--qi-border); border-radius:11px; background:var(--qi-subtle); }
+      .qi-mask-file strong { overflow:hidden; font-size:11.5px; text-overflow:ellipsis; white-space:nowrap; }
+      .qi-mask-file span { color:var(--qi-muted); font-size:10.5px; overflow-wrap:anywhere; }
+      .qi-mask-side .qi-segment { padding:3px; }
+      .qi-mask-side .qi-segment button { display:flex; align-items:center; justify-content:center; gap:6px; min-height:34px; font-size:11.5px; }
+      .qi-mask-side .qi-segment button svg { width:15px; height:15px; }
+      .qi-mask-control { display:grid; gap:7px; padding:10px; border:1px solid var(--qi-border); border-radius:11px; background:color-mix(in srgb,var(--qi-text) 2.5%,transparent); }
+      .qi-mask-control-head { display:flex; align-items:center; gap:8px; }
+      .qi-mask-control-head span { flex:1; font-size:11.5px; font-weight:600; }
+      .qi-mask-control-head strong { min-width:54px; padding:2px 6px; border-radius:6px; color:var(--qi-accent); background:color-mix(in srgb,var(--qi-accent) 11%,transparent); font-size:10.5px; text-align:right; }
+      .qi-mask-range { width:100%; accent-color:var(--qi-accent); cursor:pointer; }
+      .qi-mask-range-scale { display:flex; justify-content:space-between; color:var(--qi-muted); font-size:9.5px; }
+      .qi-mask-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; }
+      .qi-mask-actions .qi-button { height:33px; padding:0 9px; font-size:11px; }
+      .qi-mask-actions .qi-button.is-wide { grid-column:1/-1; }
+      .qi-mask-actions .qi-button.is-primary { color:#fff; border-color:transparent; background:linear-gradient(135deg,var(--qi-accent),color-mix(in srgb,var(--qi-accent-2) 72%,var(--qi-accent))); box-shadow:0 6px 18px color-mix(in srgb,var(--qi-accent) 25%,transparent); }
+      .qi-mask-note { margin-top:auto; padding:9px 10px; border-radius:10px; color:var(--qi-muted); background:var(--qi-subtle); font-size:10.5px; line-height:1.55; }
+      .qi-mask-note strong { color:var(--qi-text); }
       .qi-draft-message {
         --qi-accent:#4f8cff;
         --qi-accent-2:#7c5cff;
@@ -706,6 +845,9 @@ codexPlus.extension((ctx) => {
         .qi-summary-row { grid-template-columns:78px minmax(0,1fr) auto; }
         .qi-ref-row { grid-template-columns:78px minmax(0,1fr); }
         .qi-step span:last-child { display:none; }
+        .qi-mask-editor { padding:68px 10px 12px; }
+        .qi-mask-workspace { grid-template-columns:1fr; grid-template-rows:minmax(260px,1fr) auto; }
+        .qi-mask-side { max-height:38vh; }
       }
     `;
     document.head.append(style);
@@ -1084,6 +1226,611 @@ codexPlus.extension((ctx) => {
     }
   }
 
+  function clampNumber(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function supportedMaskFile(file) {
+    if (!file) return false;
+    const acceptedMime = new Set([
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/bmp",
+      "image/x-ms-bmp",
+    ]);
+    return acceptedMime.has(String(file.type || "").toLowerCase()) || MASK_IMAGE_EXTENSIONS.test(file.name || "");
+  }
+
+  function maskSizeLimit() {
+    if (!maskImageWidth || !maskImageHeight) return 512;
+    return Math.max(64, Math.min(2048, Math.floor(Math.min(maskImageWidth, maskImageHeight) / 2)));
+  }
+
+  function currentMaskBrushSize() {
+    return maskTool === "eraser" ? maskEraserSize : maskBrushSize;
+  }
+
+  function updateMaskControls() {
+    const hasImage = Boolean(maskBitmapCanvas && maskImageWidth && maskImageHeight);
+    const sizeMax = maskSizeLimit();
+    maskBrushSize = clampNumber(Number.parseInt(maskBrushSize, 10) || 1, 1, sizeMax);
+    maskEraserSize = clampNumber(Number.parseInt(maskEraserSize, 10) || 1, 1, sizeMax);
+
+    if (maskBrushRange) {
+      maskBrushRange.max = String(sizeMax);
+      maskBrushRange.value = String(maskBrushSize);
+      maskBrushRange.disabled = !hasImage || maskHistoryBusy;
+    }
+    if (maskEraserRange) {
+      maskEraserRange.max = String(sizeMax);
+      maskEraserRange.value = String(maskEraserSize);
+      maskEraserRange.disabled = !hasImage || maskHistoryBusy;
+    }
+    if (maskBrushValue) maskBrushValue.textContent = `${Math.round(maskBrushSize)} px`;
+    if (maskEraserValue) maskEraserValue.textContent = `${Math.round(maskEraserSize)} px`;
+    maskBrushModeButton?.classList.toggle("is-selected", maskTool === "brush");
+    maskEraserModeButton?.classList.toggle("is-selected", maskTool === "eraser");
+    if (maskBrushModeButton) maskBrushModeButton.disabled = !hasImage || maskHistoryBusy;
+    if (maskEraserModeButton) maskEraserModeButton.disabled = !hasImage || maskHistoryBusy;
+    if (maskUndoButton) maskUndoButton.disabled = !hasImage || maskHistoryBusy || !maskUndoStack.length;
+    if (maskRedoButton) maskRedoButton.disabled = !hasImage || maskHistoryBusy || !maskRedoStack.length;
+    if (maskClearButton) maskClearButton.disabled = !hasImage || maskHistoryBusy;
+    if (maskDownloadButton) {
+      maskDownloadButton.disabled = !hasImage || maskHistoryBusy || maskDownloadBusy;
+    }
+    maskCursor?.classList.toggle("is-eraser", maskTool === "eraser");
+  }
+
+  function setMaskTool(tool) {
+    if (!maskBitmapCanvas || maskHistoryBusy) return;
+    maskTool = tool === "eraser" ? "eraser" : "brush";
+    updateMaskControls();
+  }
+
+  function updateMaskCursor(event) {
+    if (!maskCursor || !maskEditorCanvas || maskEditor.hidden || !maskImageWidth) return;
+    const canvasRect = maskEditorCanvas.getBoundingClientRect();
+    const stageRect = maskStage.getBoundingClientRect();
+    if (!canvasRect.width || !canvasRect.height) {
+      maskCursor.hidden = true;
+      return;
+    }
+    const inside =
+      event.clientX >= canvasRect.left &&
+      event.clientX <= canvasRect.right &&
+      event.clientY >= canvasRect.top &&
+      event.clientY <= canvasRect.bottom;
+    if (!inside && !maskStroke) {
+      maskCursor.hidden = true;
+      return;
+    }
+    const size = Math.max(4, currentMaskBrushSize() * (canvasRect.width / maskImageWidth));
+    maskCursor.hidden = false;
+    maskCursor.style.left = `${event.clientX - stageRect.left}px`;
+    maskCursor.style.top = `${event.clientY - stageRect.top}px`;
+    maskCursor.style.width = `${size}px`;
+    maskCursor.style.height = `${size}px`;
+  }
+
+  function fitMaskCanvas() {
+    if (maskEditor.hidden || !maskWorkspace || maskWorkspace.hidden || !maskImageWidth || !maskImageHeight) return;
+    const stageRect = maskStage.getBoundingClientRect();
+    const availableWidth = Math.max(80, stageRect.width - 28);
+    const availableHeight = Math.max(80, stageRect.height - 28);
+    const scale = Math.min(availableWidth / maskImageWidth, availableHeight / maskImageHeight, 3);
+    maskEditorCanvas.style.width = `${Math.max(1, Math.floor(maskImageWidth * scale))}px`;
+    maskEditorCanvas.style.height = `${Math.max(1, Math.floor(maskImageHeight * scale))}px`;
+    if (maskCursor) maskCursor.hidden = true;
+  }
+
+  function redrawMaskDisplayRegion(x, y, width, height) {
+    if (!maskEditorContext || !maskSourceCanvas || !maskBitmapCanvas) return;
+    const left = Math.max(0, Math.floor(x));
+    const top = Math.max(0, Math.floor(y));
+    const right = Math.min(maskImageWidth, Math.ceil(x + width));
+    const bottom = Math.min(maskImageHeight, Math.ceil(y + height));
+    const regionWidth = right - left;
+    const regionHeight = bottom - top;
+    if (regionWidth <= 0 || regionHeight <= 0) return;
+    maskEditorContext.save();
+    maskEditorContext.beginPath();
+    maskEditorContext.rect(left, top, regionWidth, regionHeight);
+    maskEditorContext.clip();
+    maskEditorContext.globalAlpha = 1;
+    maskEditorContext.drawImage(
+      maskSourceCanvas,
+      left,
+      top,
+      regionWidth,
+      regionHeight,
+      left,
+      top,
+      regionWidth,
+      regionHeight,
+    );
+    maskEditorContext.globalAlpha = MASK_OVERLAY_ALPHA;
+    maskEditorContext.drawImage(
+      maskBitmapCanvas,
+      left,
+      top,
+      regionWidth,
+      regionHeight,
+      left,
+      top,
+      regionWidth,
+      regionHeight,
+    );
+    maskEditorContext.restore();
+  }
+
+  function renderMaskDisplay() {
+    if (!maskEditorContext || !maskImageWidth || !maskImageHeight) return;
+    redrawMaskDisplayRegion(0, 0, maskImageWidth, maskImageHeight);
+  }
+
+  function pushMaskUndoSnapshot() {
+    if (!maskBitmapCanvas || maskHistoryBusy) return;
+    maskUndoStack.push(maskBitmapCanvas.toDataURL("image/png"));
+    if (maskUndoStack.length > MASK_HISTORY_LIMIT) maskUndoStack.shift();
+    maskRedoStack.length = 0;
+    updateMaskControls();
+  }
+
+  function maskPointFromPointer(event) {
+    const rect = maskEditorCanvas.getBoundingClientRect();
+    return {
+      x: clampNumber(((event.clientX - rect.left) / rect.width) * maskImageWidth, 0, maskImageWidth),
+      y: clampNumber(((event.clientY - rect.top) / rect.height) * maskImageHeight, 0, maskImageHeight),
+    };
+  }
+
+  function paintMaskSegment(from, to) {
+    if (!maskBitmapContext || !maskBitmapCanvas) return;
+    const size = currentMaskBrushSize();
+    const color = maskTool === "eraser" ? "#000000" : "#ffffff";
+    maskBitmapContext.save();
+    maskBitmapContext.strokeStyle = color;
+    maskBitmapContext.fillStyle = color;
+    maskBitmapContext.lineWidth = size;
+    maskBitmapContext.lineCap = "round";
+    maskBitmapContext.lineJoin = "round";
+    maskBitmapContext.beginPath();
+    maskBitmapContext.moveTo(from.x, from.y);
+    if (Math.abs(to.x - from.x) < 0.01 && Math.abs(to.y - from.y) < 0.01) {
+      maskBitmapContext.lineTo(to.x + 0.01, to.y);
+    } else {
+      maskBitmapContext.lineTo(to.x, to.y);
+    }
+    maskBitmapContext.stroke();
+    maskBitmapContext.restore();
+    const pad = size / 2 + 3;
+    redrawMaskDisplayRegion(
+      Math.min(from.x, to.x) - pad,
+      Math.min(from.y, to.y) - pad,
+      Math.abs(to.x - from.x) + pad * 2,
+      Math.abs(to.y - from.y) + pad * 2,
+    );
+  }
+
+  function startMaskStroke(event) {
+    if (
+      event.button !== 0 ||
+      !maskBitmapCanvas ||
+      maskHistoryBusy ||
+      maskDownloadBusy
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const point = maskPointFromPointer(event);
+    pushMaskUndoSnapshot();
+    maskStroke = {
+      pointerId: event.pointerId,
+      last: point,
+    };
+    maskEditorCanvas.setPointerCapture?.(event.pointerId);
+    paintMaskSegment(point, point);
+    updateMaskCursor(event);
+  }
+
+  function moveMaskStroke(event) {
+    updateMaskCursor(event);
+    if (!maskStroke || maskStroke.pointerId !== event.pointerId || maskHistoryBusy) return;
+    event.preventDefault();
+    const samples = event.getCoalescedEvents?.() || [];
+    const events = samples.length ? samples : [event];
+    for (const sample of events) {
+      const point = maskPointFromPointer(sample);
+      paintMaskSegment(maskStroke.last, point);
+      maskStroke.last = point;
+    }
+  }
+
+  function finishMaskStroke(event) {
+    if (!maskStroke || maskStroke.pointerId !== event.pointerId) return;
+    if (maskEditorCanvas.hasPointerCapture?.(event.pointerId)) {
+      maskEditorCanvas.releasePointerCapture(event.pointerId);
+    }
+    maskStroke = null;
+    renderMaskDisplay();
+    updateMaskCursor(event);
+  }
+
+  function restoreMaskSnapshot(snapshot) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => {
+        maskBitmapContext.fillStyle = "#000000";
+        maskBitmapContext.fillRect(0, 0, maskImageWidth, maskImageHeight);
+        maskBitmapContext.drawImage(image, 0, 0, maskImageWidth, maskImageHeight);
+        renderMaskDisplay();
+        resolve();
+      };
+      image.onerror = () => reject(new Error("蒙版历史快照读取失败"));
+      image.src = snapshot;
+    });
+  }
+
+  async function undoMaskStroke() {
+    if (!maskBitmapCanvas || maskHistoryBusy || !maskUndoStack.length) return;
+    maskHistoryBusy = true;
+    updateMaskControls();
+    const current = maskBitmapCanvas.toDataURL("image/png");
+    const target = maskUndoStack.pop();
+    try {
+      maskRedoStack.push(current);
+      if (maskRedoStack.length > MASK_HISTORY_LIMIT) maskRedoStack.shift();
+      await restoreMaskSnapshot(target);
+    } catch (error) {
+      maskUndoStack.push(target);
+      ctx.toast(error?.message || "撤销失败", { type: "error" });
+    } finally {
+      maskHistoryBusy = false;
+      updateMaskControls();
+    }
+  }
+
+  async function redoMaskStroke() {
+    if (!maskBitmapCanvas || maskHistoryBusy || !maskRedoStack.length) return;
+    maskHistoryBusy = true;
+    updateMaskControls();
+    const current = maskBitmapCanvas.toDataURL("image/png");
+    const target = maskRedoStack.pop();
+    try {
+      maskUndoStack.push(current);
+      if (maskUndoStack.length > MASK_HISTORY_LIMIT) maskUndoStack.shift();
+      await restoreMaskSnapshot(target);
+    } catch (error) {
+      maskRedoStack.push(target);
+      ctx.toast(error?.message || "重做失败", { type: "error" });
+    } finally {
+      maskHistoryBusy = false;
+      updateMaskControls();
+    }
+  }
+
+  function clearMaskCanvas() {
+    if (!maskBitmapCanvas || maskHistoryBusy || maskDownloadBusy) return;
+    pushMaskUndoSnapshot();
+    maskBitmapContext.fillStyle = "#000000";
+    maskBitmapContext.fillRect(0, 0, maskImageWidth, maskImageHeight);
+    renderMaskDisplay();
+    updateMaskControls();
+  }
+
+  function binaryMaskDataUrl() {
+    const exportCanvas = document.createElement("canvas");
+    exportCanvas.width = maskImageWidth;
+    exportCanvas.height = maskImageHeight;
+    const exportContext = exportCanvas.getContext("2d", { alpha: false });
+    const pixels = maskBitmapContext.getImageData(0, 0, maskImageWidth, maskImageHeight);
+    const data = pixels.data;
+    for (let index = 0; index < data.length; index += 4) {
+      const value = data[index] >= 128 ? 255 : 0;
+      data[index] = value;
+      data[index + 1] = value;
+      data[index + 2] = value;
+      data[index + 3] = 255;
+    }
+    exportContext.putImageData(pixels, 0, 0);
+    return exportCanvas.toDataURL("image/png");
+  }
+
+  async function downloadMaskPng() {
+    if (!maskBitmapCanvas || maskHistoryBusy || maskDownloadBusy) return;
+    maskDownloadBusy = true;
+    updateMaskControls();
+    try {
+      const dataUrl = binaryMaskDataUrl();
+      const saved = await ctx.backend.call("saveMask", { dataUrl });
+      if (maskStatusLabel) maskStatusLabel.textContent = `已保存：${saved.path}`;
+      ctx.toast(`蒙版已保存：${saved.path}`, { type: "success" });
+    } catch (error) {
+      if (maskStatusLabel) maskStatusLabel.textContent = error?.message || "保存蒙版失败";
+      ctx.toast(error?.message || "保存蒙版失败", { type: "error" });
+    } finally {
+      maskDownloadBusy = false;
+      updateMaskControls();
+    }
+  }
+
+  function fileToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取图片文件失败"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function decodeImageDataUrl(dataUrl) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error("无法解码所选图片，请检查文件格式"));
+      image.src = dataUrl;
+    });
+  }
+
+  async function loadMaskFile(file) {
+    if (!supportedMaskFile(file)) {
+      ctx.toast("请选择 PNG、JPG、WebP 或 BMP 图片", { type: "warn" });
+      return;
+    }
+    if (file.size > MASK_MAX_FILE_BYTES) {
+      ctx.toast("图片文件不能超过 50 MB", { type: "warn" });
+      return;
+    }
+    const token = ++maskLoadToken;
+    if (maskStatusLabel) maskStatusLabel.textContent = "正在读取图片…";
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      const image = await decodeImageDataUrl(dataUrl);
+      if (token !== maskLoadToken) return;
+      const width = image.naturalWidth || image.width;
+      const height = image.naturalHeight || image.height;
+      if (!width || !height) throw new Error("图片尺寸无效");
+      if (width * height > MASK_MAX_PIXELS) {
+        throw new Error("图片像素总量超过 5000 万，当前设备无法安全创建原尺寸蒙版");
+      }
+
+      maskSourceCanvas = document.createElement("canvas");
+      maskSourceCanvas.width = width;
+      maskSourceCanvas.height = height;
+      maskSourceContext = maskSourceCanvas.getContext("2d", { alpha: false });
+      maskSourceContext.drawImage(image, 0, 0, width, height);
+
+      maskBitmapCanvas = document.createElement("canvas");
+      maskBitmapCanvas.width = width;
+      maskBitmapCanvas.height = height;
+      maskBitmapContext = maskBitmapCanvas.getContext("2d", { alpha: false });
+      maskBitmapContext.fillStyle = "#000000";
+      maskBitmapContext.fillRect(0, 0, width, height);
+
+      maskEditorCanvas.width = width;
+      maskEditorCanvas.height = height;
+      maskEditorContext = maskEditorCanvas.getContext("2d", { alpha: false });
+      maskImageWidth = width;
+      maskImageHeight = height;
+      maskImageName = file.name || "未命名图片";
+      maskUndoStack.length = 0;
+      maskRedoStack.length = 0;
+      const minSide = Math.min(width, height);
+      maskBrushSize = clampNumber(Math.max(8, Math.round(minSide / 24)), 1, maskSizeLimit());
+      maskEraserSize = clampNumber(Math.max(12, Math.round(minSide / 16)), 1, maskSizeLimit());
+      maskTool = "brush";
+      maskStroke = null;
+      maskEmptyView.hidden = true;
+      maskWorkspace.hidden = false;
+      maskFileNameLabel.textContent = maskImageName;
+      maskDimensionsLabel.textContent = `${width} × ${height} px`;
+      maskStatusLabel.textContent = "画布已就绪 · 画笔默认绘制白色蒙版";
+      renderMaskDisplay();
+      updateMaskControls();
+      ctx.setTimeout(fitMaskCanvas, 30);
+      ctx.toast("图片已载入，可以开始绘制蒙版", { type: "success" });
+    } catch (error) {
+      if (token !== maskLoadToken) return;
+      const message = error?.message || "读取图片失败";
+      if (maskStatusLabel) maskStatusLabel.textContent = message;
+      ctx.toast(message, { type: "error" });
+    } finally {
+      if (maskFileInput) maskFileInput.value = "";
+    }
+  }
+
+  function openMaskEditor() {
+    closeImageViewer();
+    maskEditor.hidden = false;
+    if (maskWorkspace && !maskWorkspace.hidden) ctx.setTimeout(fitMaskCanvas, 30);
+  }
+
+  function closeMaskEditor() {
+    if (maskStroke && maskEditorCanvas.hasPointerCapture?.(maskStroke.pointerId)) {
+      maskEditorCanvas.releasePointerCapture(maskStroke.pointerId);
+    }
+    maskStroke = null;
+    if (maskCursor) maskCursor.hidden = true;
+    maskEditor.classList.remove("is-dragging");
+    maskEditor.hidden = true;
+  }
+
+  function buildMaskEditor() {
+    if (maskEditor.childElementCount) return;
+    const closeButton = buttonIcon("close", "关闭蒙版创建", "qi-icon-btn", closeMaskEditor);
+    const chooseButton = button("选择图片", "qi-button is-primary", () => maskFileInput?.click(), {
+      icon: "upload",
+    });
+    maskFileInput = h("input", {
+      attrs: {
+        type: "file",
+        accept: ".png,.jpg,.jpeg,.webp,.bmp,image/png,image/jpeg,image/webp,image/bmp",
+      },
+    });
+    maskFileInput.hidden = true;
+    maskFileInput.addEventListener("change", () => {
+      const file = maskFileInput.files?.[0];
+      if (file) void loadMaskFile(file);
+    });
+    maskEmptyView = h("div", { className: "qi-mask-empty" }, [
+      h("div", { className: "qi-mask-empty-icon" }, icon("mask")),
+      h("h2", { text: "选择一张图片创建黑白蒙版" }),
+      h("p", {
+        text: "蒙版画笔会把涂抹区域设为纯白，其他区域保持纯黑；橡皮擦会把擦除区域恢复为纯黑。下载结果始终与源图尺寸完全一致。",
+      }),
+      chooseButton,
+      h("span", { className: "qi-mask-empty-note", text: "支持 PNG、JPG、WebP、BMP · 图片只在本地处理" }),
+    ]);
+
+    maskEditorCanvas = h("canvas", {
+      className: "qi-mask-editor-canvas",
+      ariaLabel: "蒙版绘制画布",
+    });
+    maskCursor = h("div", { className: "qi-mask-cursor" });
+    maskCursor.hidden = true;
+    maskStage = h("div", { className: "qi-mask-stage" }, [
+      maskEditorCanvas,
+      maskCursor,
+      h("span", { className: "qi-mask-stage-badge", text: "编辑视图：源图 + 半透明蒙版 · 下载：严格黑白 PNG" }),
+    ]);
+    maskEditorCanvas.addEventListener("pointerdown", startMaskStroke);
+    maskEditorCanvas.addEventListener("pointermove", moveMaskStroke);
+    maskEditorCanvas.addEventListener("pointerup", finishMaskStroke);
+    maskEditorCanvas.addEventListener("pointercancel", finishMaskStroke);
+    maskEditorCanvas.addEventListener("pointerleave", (event) => {
+      if (!maskStroke) updateMaskCursor({ ...event, clientX: -1, clientY: -1 });
+    });
+
+    maskBrushModeButton = h("button", { type: "button", className: "is-selected" }, [
+      icon("brush"),
+      h("span", { text: "蒙版画笔" }),
+    ]);
+    maskEraserModeButton = h("button", { type: "button" }, [
+      icon("eraser"),
+      h("span", { text: "蒙版橡皮擦" }),
+    ]);
+    maskBrushModeButton.addEventListener("click", () => setMaskTool("brush"));
+    maskEraserModeButton.addEventListener("click", () => setMaskTool("eraser"));
+
+    maskBrushRange = h("input", {
+      className: "qi-mask-range",
+      attrs: { type: "range", min: 1, max: 512, step: 1, value: maskBrushSize },
+    });
+    maskEraserRange = h("input", {
+      className: "qi-mask-range",
+      attrs: { type: "range", min: 1, max: 512, step: 1, value: maskEraserSize },
+    });
+    maskBrushValue = h("strong", { text: `${maskBrushSize} px` });
+    maskEraserValue = h("strong", { text: `${maskEraserSize} px` });
+    maskBrushRange.addEventListener("input", () => {
+      maskBrushSize = Number.parseInt(maskBrushRange.value, 10) || 1;
+      updateMaskControls();
+    });
+    maskEraserRange.addEventListener("input", () => {
+      maskEraserSize = Number.parseInt(maskEraserRange.value, 10) || 1;
+      updateMaskControls();
+    });
+
+    maskUndoButton = button("撤销", "qi-button", () => void undoMaskStroke(), { icon: "undo" });
+    maskRedoButton = button("重做", "qi-button", () => void redoMaskStroke(), { icon: "redo" });
+    maskClearButton = button("清空", "qi-button is-danger", clearMaskCanvas, { icon: "trash" });
+    maskDownloadButton = button("下载蒙版 PNG", "qi-button is-primary is-wide", () => void downloadMaskPng(), {
+      icon: "download",
+    });
+    const replaceButton = button("更换图片", "qi-button", () => maskFileInput.click(), { icon: "image" });
+
+    maskFileNameLabel = h("strong", { text: "未选择图片" });
+    maskDimensionsLabel = h("span", { text: "—" });
+    maskStatusLabel = h("span", { text: "请选择一个本地图片文件" });
+
+    const side = h("aside", { className: "qi-mask-side" }, [
+      h("div", { className: "qi-mask-side-section" }, [
+        h("div", { className: "qi-mask-side-title", text: "当前图片" }),
+        h("div", { className: "qi-mask-file" }, [
+          maskFileNameLabel,
+          maskDimensionsLabel,
+          maskStatusLabel,
+        ]),
+      ]),
+      h("div", { className: "qi-mask-side-section" }, [
+        h("div", { className: "qi-mask-side-title", text: "绘制工具" }),
+        h("div", { className: "qi-segment" }, [maskBrushModeButton, maskEraserModeButton]),
+      ]),
+      h("div", { className: "qi-mask-side-section" }, [
+        h("div", { className: "qi-mask-side-title", text: "工具粗细（源图像素）" }),
+        h("div", { className: "qi-mask-control" }, [
+          h("div", { className: "qi-mask-control-head" }, [
+            h("span", { text: "蒙版画笔" }),
+            maskBrushValue,
+          ]),
+          maskBrushRange,
+          h("div", { className: "qi-mask-range-scale" }, [
+            h("span", { text: "1 px" }),
+            h("span", { text: "最大随图片尺寸调整" }),
+          ]),
+        ]),
+        h("div", { className: "qi-mask-control" }, [
+          h("div", { className: "qi-mask-control-head" }, [
+            h("span", { text: "蒙版橡皮擦" }),
+            maskEraserValue,
+          ]),
+          maskEraserRange,
+          h("div", { className: "qi-mask-range-scale" }, [
+            h("span", { text: "1 px" }),
+            h("span", { text: "最大随图片尺寸调整" }),
+          ]),
+        ]),
+      ]),
+      h("div", { className: "qi-mask-side-section" }, [
+        h("div", { className: "qi-mask-side-title", text: "操作" }),
+        h("div", { className: "qi-mask-actions" }, [
+          maskUndoButton,
+          maskRedoButton,
+          maskClearButton,
+          replaceButton,
+          maskDownloadButton,
+        ]),
+      ]),
+      h("div", { className: "qi-mask-note" }, [
+        h("strong", { text: "输出说明：" }),
+        " 白色代表选中，黑色代表排除。编辑画面为便于对照的半透明叠加，下载文件为原尺寸、不透明的纯黑纯白 PNG。",
+      ]),
+    ]);
+    maskWorkspace = h("div", { className: "qi-mask-workspace" }, [maskStage, side]);
+    maskWorkspace.hidden = true;
+
+    const header = h("div", { className: "qi-mask-header" }, [
+      h("div", { className: "qi-mask-brand" }, icon("mask")),
+      h("div", {}, [
+        h("div", { className: "qi-mask-title", text: "蒙版创建" }),
+        h("div", { className: "qi-mask-subtitle", text: "本地绘制黑白蒙版 · 输出与源图同尺寸 PNG" }),
+      ]),
+      h("div", { className: "qi-spacer" }),
+      closeButton,
+    ]);
+    const main = h("div", { className: "qi-mask-main" }, [maskEmptyView, maskWorkspace]);
+    maskEditor.append(header, main, maskFileInput);
+
+    maskEditor.addEventListener("dragover", (event) => {
+      if (![...(event.dataTransfer?.types || [])].includes("Files")) return;
+      event.preventDefault();
+      maskEditor.classList.add("is-dragging");
+    });
+    maskEditor.addEventListener("dragleave", (event) => {
+      if (!maskEditor.contains(event.relatedTarget)) maskEditor.classList.remove("is-dragging");
+    });
+    maskEditor.addEventListener("drop", (event) => {
+      if (![...(event.dataTransfer?.types || [])].includes("Files")) return;
+      event.preventDefault();
+      maskEditor.classList.remove("is-dragging");
+      const file = [...(event.dataTransfer?.files || [])].find(supportedMaskFile);
+      if (file) void loadMaskFile(file);
+      else ctx.toast("请选择 PNG、JPG、WebP 或 BMP 图片", { type: "warn" });
+    });
+    updateMaskControls();
+  }
+
   function positionPanel() {
     if (panel.hidden) return;
     const composer =
@@ -1338,14 +2085,24 @@ codexPlus.extension((ctx) => {
     ]);
     historyCard.addEventListener("click", () => void enterHistoryView());
 
+    const maskCard = h("button", { type: "button", className: "qi-home-choice" }, [
+      h("span", { className: "qi-home-choice-icon is-mask" }, icon("mask")),
+      h("span", { className: "qi-home-choice-copy" }, [
+        h("strong", { text: "蒙版创建" }),
+        h("span", { text: "选择图片，用画笔和橡皮擦制作原尺寸黑白蒙版" }),
+      ]),
+      h("span", { className: "qi-home-choice-arrow" }, icon("chevron")),
+    ]);
+    maskCard.addEventListener("click", openMaskEditor);
+
     return [
       h("h2", { className: "qi-section-title", text: "Qwen Image Studio" }),
       h("p", {
         className: "qi-section-desc",
-        text: "从生成记录继续查看已有图片，或开始一次新的文生图 / 图像编辑。",
+        text: "开始图像生成、查看生成记录，或在本地制作可下载的黑白蒙版。",
       }),
       renderGenerationNotice(),
-      h("div", { className: "qi-home-grid" }, [startCard, historyCard]),
+      h("div", { className: "qi-home-grid" }, [startCard, historyCard, maskCard]),
       h("div", { className: "qi-home-note" }, [
         icon("warning"),
         h("span", {
@@ -2205,6 +2962,30 @@ codexPlus.extension((ctx) => {
     ]);
   }
 
+  function createResultPromptSection(result) {
+    const prompt = String(result?.prompt || "").trim();
+    const negativePrompt = String(result?.parameters?.negative_prompt || "").trim();
+    const promptBlock = (label, text) =>
+      h("section", { className: "qi-result-prompt" }, [
+        h("div", { className: "qi-result-prompt-head" }, [
+          h("strong", { text: label }),
+          text
+            ? button("复制", "qi-button qi-result-prompt-copy", () => {
+                void copyTextWithFeedback(text, `已复制${label}`);
+              }, { icon: "copy" })
+            : null,
+        ]),
+        h("div", {
+          className: "qi-result-prompt-text",
+          text: text || "未保存提示词",
+        }),
+      ]);
+    return h("div", { className: "qi-result-prompts" }, [
+      promptBlock("提示词", prompt),
+      negativePrompt ? promptBlock("反向提示词", negativePrompt) : null,
+    ]);
+  }
+
   function renderResultBody() {
     const result = historyViewResult || lastResult;
     if (!result) {
@@ -2256,9 +3037,12 @@ codexPlus.extension((ctx) => {
         text: `已保存 ${result.images?.length || 0} 张图片。${downloadRemainingLabel(result)}；过期后仍可查看预览，但不能下载。`,
       }),
       grid,
+      createResultPromptSection(result),
       h("div", { className: "qi-result-summary" }, [
         h("strong", { text: `${model?.name || result.modelId} · ${result.elapsedMs ? `${(result.elapsedMs / 1000).toFixed(1)} 秒` : "已完成"}` }),
-        h("span", { text: result.prompt || "" }),
+        h("span", {
+          text: `${historyModeLabel(result)} · ${result.images?.length || 0} 张图片${result.referenceCount ? ` · ${result.referenceCount} 张参考图` : ""}`,
+        }),
       ]),
     ];
   }
@@ -2979,6 +3763,16 @@ codexPlus.extension((ctx) => {
     document.addEventListener(
       "keydown",
       (event) => {
+        if (!maskEditor.hidden && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+          event.preventDefault();
+          if (event.shiftKey) void redoMaskStroke();
+          else void undoMaskStroke();
+          return;
+        }
+        if (event.key === "Escape" && !maskEditor.hidden) {
+          closeMaskEditor();
+          return;
+        }
         if (event.key === "Escape" && !imageViewer.hidden) {
           closeImageViewer();
           return;
@@ -3032,6 +3826,7 @@ codexPlus.extension((ctx) => {
       () => {
         positionPanel();
         syncPlusMenuItem();
+        fitMaskCanvas();
       },
       { signal: abort.signal },
     );
@@ -3042,6 +3837,7 @@ codexPlus.extension((ctx) => {
       variableCleanup();
       panel.remove();
       imageViewer.remove();
+      maskEditor.remove();
       document.getElementById(PLUS_ITEM_ID)?.remove();
     };
   });
@@ -3145,6 +3941,7 @@ codexPlus.extension((ctx) => {
   if (!activeConversationKey) activeConversationKey = fallbackConversationKey();
   normalizeState();
   document.getElementById("qi-debug-navigation")?.remove();
+  buildMaskEditor();
   void refreshStatus();
   const pinnedResultIds = new Set();
   for (const result of pinnedResults) {

@@ -491,6 +491,18 @@ export default (ctx) => {
     return destination;
   }
 
+  function uniqueMaskDestination(directory) {
+    const stamp = new Date().toISOString().replace(/\D/g, "").slice(0, 14);
+    const base = `qwen-image-mask_${stamp}`;
+    let destination = path.join(directory, `${base}.png`);
+    let suffix = 2;
+    while (fs.existsSync(destination)) {
+      destination = path.join(directory, `${base}_${suffix}.png`);
+      suffix += 1;
+    }
+    return destination;
+  }
+
   async function downloadImage(source, destination, signal) {
     let buffer;
     let declaredMime = "";
@@ -663,6 +675,25 @@ export default (ctx) => {
         fileName: path.basename(destination),
         bytes: image.buffer.length,
         expiresAt: image.expiresAt,
+      };
+    },
+
+    saveMask({ dataUrl }) {
+      const parsed = parseDataUrl(dataUrl);
+      if (parsed.mime !== "image/png") throw new Error("蒙版文件必须是 PNG 格式");
+      const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      if (parsed.buffer.length < 24 || !parsed.buffer.subarray(0, 8).equals(signature)) {
+        throw new Error("蒙版 PNG 数据无效");
+      }
+      if (parsed.buffer.length > 64 * 1024 * 1024) throw new Error("蒙版文件异常过大");
+      const directory = resolveDownloadDirectory();
+      const destination = uniqueMaskDestination(directory);
+      fs.writeFileSync(destination, parsed.buffer, { flag: "wx" });
+      return {
+        path: destination,
+        directory,
+        fileName: path.basename(destination),
+        bytes: parsed.buffer.length,
       };
     },
 
