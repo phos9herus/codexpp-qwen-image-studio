@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
+import { spawn } from "node:child_process";
 
 const DASHSCOPE_PATH = "/api/v1/services/aigc/multimodal-generation/generation";
 const RESULT_DOWNLOAD_TTL_MS = 24 * 60 * 60 * 1000;
@@ -230,6 +231,33 @@ function writeJson(file, value) {
   const temp = `${file}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(value, null, 2), "utf8");
   fs.renameSync(temp, file);
+}
+
+function openSystemFileManager(directory, selectedPath = "") {
+  return new Promise((resolve, reject) => {
+    let command;
+    let args;
+    if (process.platform === "win32") {
+      command = "explorer.exe";
+      args = selectedPath ? [`/select,${selectedPath}`] : [directory];
+    } else if (process.platform === "darwin") {
+      command = "open";
+      args = selectedPath ? ["-R", selectedPath] : [directory];
+    } else {
+      command = "xdg-open";
+      args = [directory];
+    }
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: false,
+    });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
 }
 
 export default (ctx) => {
@@ -705,6 +733,47 @@ export default (ctx) => {
         dataUrl: image.dataUrl,
         fileName: image.fileName,
         expiresAt: downloadExpiryFor(image.item),
+      };
+    },
+
+    async openResultFolder({ jobId }) {
+      const safeJob = safeText(jobId, 80);
+      const history = readHistory(historyFile);
+      const item = history.find((entry) => entry?.jobId === safeJob);
+      if (!item) throw new Error("没有找到这次生成记录");
+      const directory = path.resolve(path.join(resultsDir, item.jobId));
+      if (!fs.existsSync(directory) || !fs.statSync(directory).isDirectory()) {
+        throw new Error("生成结果文件夹不存在");
+      }
+      const firstImage = item.images?.[0];
+      const candidate = firstImage?.file ? path.join(directory, path.basename(String(firstImage.file))) : "";
+      const selectedPath = candidate && fs.existsSync(candidate) ? candidate : "";
+      await openSystemFileManager(directory, selectedPath);
+      return {
+        ok: true,
+        directory,
+        selectedPath,
+      };
+    },
+
+    getHistoryPage({ offset = 0, limit = 12 } = {}) {
+      const history = readHistory(historyFile);
+      const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
+      const safeLimit = Math.max(1, Math.min(500, Number.parseInt(limit, 10) || 12));
+      const items = history.slice(safeOffset, safeOffset + safeLimit).map((item) => {
+        const expiresAt = downloadExpiryFor(item);
+        return {
+          ...item,
+          downloadExpiresAt: expiresAt ? new Date(expiresAt).toISOString() : "",
+          downloadAvailable: Boolean(expiresAt && Date.now() < expiresAt),
+        };
+      });
+      return {
+        items,
+        total: history.length,
+        offset: safeOffset,
+        limit: safeLimit,
+        hasMore: safeOffset + items.length < history.length,
       };
     },
 

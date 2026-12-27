@@ -113,6 +113,7 @@ codexPlus.extension((ctx) => {
   const MASK_MAX_PIXELS = 50_000_000;
   const MASK_HISTORY_LIMIT = 20;
   const MASK_OVERLAY_ALPHA = 0.58;
+  const HISTORY_PAGE_SIZE = 12;
   const RESULT_DOWNLOAD_TTL_MS = 24 * 60 * 60 * 1000;
   const CONVERSATION_RESULTS_STORAGE_KEY = "conversationResults";
   let savedDraft = ctx.storage.get("draft", {});
@@ -141,7 +142,10 @@ codexPlus.extension((ctx) => {
   let pendingResultRevealJobId = "";
   let historyEntries = [];
   let historyLoading = false;
+  let historyLoadingMore = false;
   let historyLoaded = false;
+  let historyTotal = 0;
+  let historyHasMore = false;
   let historyError = "";
   let historyViewResult = null;
   let resultDetailBackStage = "home";
@@ -283,6 +287,7 @@ codexPlus.extension((ctx) => {
       redo: "m16 7 4 4-4 4m3-4h-8a6 6 0 0 0-6 6",
       trash: "M5 7h14M9 7V4h6v3m-8 0 1 13h8l1-13M10 10v6m4-6v6",
       upload: "M12 16V4m0 0-4 4m4-4 4 4M5 15v5h14v-5",
+      folder: "M3.5 6.5h6l1.8 2H20.5v10h-17v-12Zm0 2h17",
       text: "M5 6h14M12 6v13M8 19h8",
       wand:
         "m4 20 3-1 9-9m0 0 3-3-3-3-3 3 3 3ZM5 5v3M3.5 6.5h3M17 15v4M15 17h4",
@@ -565,6 +570,9 @@ codexPlus.extension((ctx) => {
       .qi-history-expiry.is-expired { color:var(--qi-danger); }
       .qi-history-actions { display:flex; align-items:center; gap:7px; margin-top:2px; }
       .qi-history-actions .qi-button { height:30px; padding:0 10px; font-size:11px; }
+      .qi-history-pagination { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:12px; padding:10px 12px; border:1px solid var(--qi-border); border-radius:12px; color:var(--qi-muted); background:var(--qi-subtle); font-size:11px; }
+      .qi-history-pagination .qi-button { height:31px; padding:0 10px; font-size:11px; }
+      .qi-history-pagination-done { color:var(--qi-success); font-weight:600; }
       .qi-history-state { min-height:180px; display:flex; align-items:center; justify-content:center; gap:9px; color:var(--qi-muted); }
       .qi-history-empty { min-height:220px; display:grid; place-items:center; align-content:center; gap:7px; color:var(--qi-muted); text-align:center; }
       .qi-history-empty svg { width:34px; height:34px; }
@@ -1916,14 +1924,25 @@ codexPlus.extension((ctx) => {
   }
 
   let historyRefreshPromise = null;
-  async function refreshHistory() {
+  let historyLoadMorePromise = null;
+  async function refreshHistory(options = {}) {
+    if (historyLoadingMore && historyLoadMorePromise) return historyLoadMorePromise;
     if (historyRefreshPromise) return historyRefreshPromise;
+    const reset = options.reset === true;
+    const desiredLimit = reset
+      ? HISTORY_PAGE_SIZE
+      : Math.max(HISTORY_PAGE_SIZE, Math.min(500, historyEntries.length));
     historyRefreshPromise = (async () => {
       historyLoading = true;
       historyError = "";
       try {
-        const entries = await ctx.backend.call("getHistory", { limit: 12 });
-        historyEntries = Array.isArray(entries) ? entries : [];
+        const page = await ctx.backend.call("getHistoryPage", {
+          offset: 0,
+          limit: desiredLimit,
+        });
+        historyEntries = Array.isArray(page?.items) ? page.items : [];
+        historyTotal = Math.max(0, Number(page?.total) || historyEntries.length);
+        historyHasMore = Boolean(page?.hasMore);
         historyLoaded = true;
       } catch (error) {
         historyError = error?.message || "读取生成记录失败";
@@ -1937,6 +1956,42 @@ codexPlus.extension((ctx) => {
       historyRefreshPromise = null;
     }
     if (state.panelOpen && (state.stage === "home" || state.stage === "history")) renderPanel();
+  }
+
+  async function loadMoreHistory() {
+    if (historyLoading || historyLoadingMore || !historyHasMore) return;
+    if (historyLoadMorePromise) return historyLoadMorePromise;
+    historyLoadMorePromise = (async () => {
+      historyLoadingMore = true;
+      historyError = "";
+      renderPanel();
+      try {
+        const page = await ctx.backend.call("getHistoryPage", {
+          offset: historyEntries.length,
+          limit: HISTORY_PAGE_SIZE,
+        });
+        const existingIds = new Set(historyEntries.map((entry) => entry?.jobId));
+        const nextEntries = (Array.isArray(page?.items) ? page.items : []).filter(
+          (entry) => entry?.jobId && !existingIds.has(entry.jobId),
+        );
+        historyEntries = [...historyEntries, ...nextEntries];
+        historyTotal = Math.max(historyEntries.length, Number(page?.total) || 0);
+        historyHasMore = Boolean(page?.hasMore) && historyEntries.length < historyTotal;
+        historyLoaded = true;
+      } catch (error) {
+        historyError = error?.message || "加载更多生成记录失败";
+        ctx.toast(historyError, { type: "error" });
+      } finally {
+        historyLoadingMore = false;
+      }
+    })();
+    try {
+      await historyLoadMorePromise;
+    } finally {
+      historyLoadMorePromise = null;
+    }
+    if (state.panelOpen && state.stage === "history") renderPanel();
+    await hydrateHistoryPreviews();
   }
 
   async function hydrateHistoryPreviews() {
@@ -1963,7 +2018,7 @@ codexPlus.extension((ctx) => {
     state.stage = "history";
     historyViewResult = null;
     renderPanel();
-    await refreshHistory();
+    await refreshHistory({ reset: !historyLoaded });
     await hydrateHistoryPreviews();
   }
 
@@ -2075,8 +2130,8 @@ codexPlus.extension((ctx) => {
         h("strong", { text: "生成记录" }),
         h("span", {
           text: historyLoaded
-            ? historyEntries.length
-              ? `最近 ${historyEntries.length} 条生成结果可查看`
+            ? historyTotal
+              ? `共 ${historyTotal} 条生成结果 · 每次加载 ${HISTORY_PAGE_SIZE} 条`
               : "还没有生成记录"
             : "查看模型、预览图和有效下载入口",
         }),
@@ -2198,6 +2253,12 @@ codexPlus.extension((ctx) => {
       download.addEventListener("click", () => void downloadResultImages(entry));
 
       const view = button("查看", "qi-button", () => openHistoryResult(entry), { icon: "image" });
+      const openFolder = button(
+        "打开文件夹",
+        "qi-button",
+        () => void openResultFolder(entry),
+        { icon: "folder", title: "在文件资源管理器中定位该次生成的结果图片" },
+      );
       const info = h("div", { className: "qi-history-info" }, [
         h("div", { className: "qi-history-model-row" }, [
           h("strong", { text: model?.name || entry.modelId }),
@@ -2210,21 +2271,42 @@ codexPlus.extension((ctx) => {
           text: downloadRemainingLabel(entry),
         }),
         createDownloadUrlElement(entry, 0, { compact: true }),
-        h("div", { className: "qi-history-actions" }, [view, download]),
+        h("div", { className: "qi-history-actions" }, [view, openFolder, download]),
       ]);
       list.append(h("article", { className: "qi-history-card" }, [preview, info]));
     }
+    const remaining = Math.max(0, historyTotal - historyEntries.length);
+    const pagination = h("div", { className: "qi-history-pagination" }, [
+      h("span", {
+        text: `已显示 ${historyEntries.length} / ${historyTotal} 条`,
+      }),
+      remaining > 0 || historyHasMore
+        ? button(
+            historyLoadingMore ? "正在加载…" : `加载更多（剩余 ${remaining} 条）`,
+            "qi-button",
+            () => void loadMoreHistory(),
+            {
+              icon: historyLoadingMore ? null : "chevron",
+              disabled: historyLoading || historyLoadingMore,
+            },
+          )
+        : h("span", { className: "qi-history-pagination-done", text: "已加载全部记录" }),
+    ]);
     return [
       h("div", { className: "qi-history-heading" }, [
         h("div", {}, [
           h("h2", { className: "qi-section-title", text: "生成记录" }),
-          h("p", { className: "qi-section-desc", text: "预览长期保留；图片下载入口从生成完成起 24 小时内有效。" }),
+          h("p", {
+            className: "qi-section-desc",
+            text: `共 ${historyTotal} 条；每次加载 ${HISTORY_PAGE_SIZE} 条，图片下载入口从生成完成起 24 小时内有效。`,
+          }),
         ]),
         button("刷新", "qi-button", () => {
-          void refreshHistory().then(() => hydrateHistoryPreviews());
-        }, { icon: "retry", disabled: historyLoading }),
+          void refreshHistory({ reset: true }).then(() => hydrateHistoryPreviews());
+        }, { icon: "retry", disabled: historyLoading || historyLoadingMore }),
       ]),
       list,
+      pagination,
     ];
   }
 
@@ -2903,6 +2985,18 @@ codexPlus.extension((ctx) => {
     }
   }
 
+  async function openResultFolder(result) {
+    if (!result?.jobId) return;
+    try {
+      const opened = await ctx.backend.call("openResultFolder", {
+        jobId: result.jobId,
+      });
+      ctx.toast(`已在文件资源管理器中打开：${opened.directory}`, { type: "success" });
+    } catch (error) {
+      ctx.toast(error?.message || "无法打开生成结果文件夹", { type: "error" });
+    }
+  }
+
   async function copyTextWithFeedback(text, successMessage) {
     try {
       if (navigator.clipboard?.writeText) {
@@ -3071,6 +3165,7 @@ codexPlus.extension((ctx) => {
     }
     if (state.stage === "result") {
       const backToHistory = resultDetailBackStage === "history";
+      const detailResult = historyViewResult || lastResult;
       return h("div", { className: "qi-footer" }, [
         button(backToHistory ? "返回记录" : "返回首页", "qi-button", () => {
           if (backToHistory) {
@@ -3082,6 +3177,14 @@ codexPlus.extension((ctx) => {
             returnToHome();
           }
         }, { icon: "retry" }),
+        detailResult?.jobId
+          ? button(
+              "打开文件夹",
+              "qi-button",
+              () => void openResultFolder(detailResult),
+              { icon: "folder", title: "在文件资源管理器中定位该次生成的结果图片" },
+            )
+          : null,
         h("div", { className: "qi-spacer" }),
         button("关闭", "qi-button", closePanel),
         button("继续生成", "qi-button is-primary", () => {
@@ -3339,15 +3442,20 @@ codexPlus.extension((ctx) => {
       pendingResultRevealJobId = result.jobId;
       addPinnedResult(result);
       ctx.storage.set("lastResult", resultForStorage(lastResult));
-      historyEntries = [
-        {
+      if (historyLoaded) {
+        const existed = historyEntries.some((entry) => entry?.jobId === result.jobId);
+        const historyEntry = {
           ...resultForStorage(result),
           downloadExpiresAt: new Date(downloadExpiresAt(result)).toISOString(),
           downloadAvailable: true,
-        },
-        ...historyEntries.filter((entry) => entry?.jobId !== result.jobId),
-      ].slice(0, 12);
-      historyLoaded = true;
+        };
+        historyEntries = [
+          historyEntry,
+          ...historyEntries.filter((entry) => entry?.jobId !== result.jobId),
+        ];
+        historyTotal = Math.max(historyEntries.length, historyTotal + (existed ? 0 : 1));
+        historyHasMore = historyEntries.length < historyTotal;
+      }
 
       if (meta.returnedHome) {
         generationNoticesByConversation.set(meta.conversationKey, {

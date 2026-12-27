@@ -4,7 +4,7 @@
     "codexpp": 1
   },
   "name": "Qwen Image Studio",
-  "version": "1.0.25",
+  "version": "1.0.27",
   "description": "在 Codex 输入框的“+”菜单中按步骤配置 Qwen-Image 模型、生成功能与参数，管理参考图并通过 DashScope 生成或编辑图像，同时在本地创建可下载的黑白蒙版。",
   "renderer": [
     "renderer.js"
