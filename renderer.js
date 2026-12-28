@@ -826,7 +826,7 @@ codexPlus.extension((ctx) => {
       }
       .qi-plus-item:hover,
       .qi-plus-item.is-active {
-        background:color-mix(in srgb, currentColor 9%, transparent);
+        background:color-mix(in srgb, currentColor 9%, transparent) !important;
       }
       .qi-plus-item:focus-visible {
         outline:none;
@@ -842,7 +842,12 @@ codexPlus.extension((ctx) => {
       .qi-plus-title { flex:0 0 auto; font-size:var(--text-sm, .875rem); font-weight:500; }
       .qi-plus-desc { min-width:0; margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:color-mix(in srgb,currentColor 56%,transparent); font-size:var(--text-xs, .75rem); }
       [data-mention-list-scroll-area] [data-list-navigation-item="true"].qi-menu-active {
-        background:color-mix(in srgb, currentColor 9%, transparent);
+        background:color-mix(in srgb, currentColor 9%, transparent) !important;
+      }
+      [data-mention-list-scroll-area]:has(#${PLUS_ITEM_ID}.is-active)
+        [data-list-navigation-item="true"]:not(#${PLUS_ITEM_ID}) {
+        background:transparent !important;
+        box-shadow:none !important;
       }
       .qi-codex-action { color:currentColor; }
       @media (max-width: 720px) {
@@ -912,11 +917,11 @@ codexPlus.extension((ctx) => {
         ...oldDrafts.map((entry) => ({ ...entry, conversationKey: newKey })),
         ...(draftPromptsByConversation.get(newKey) || []),
       ].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
-      const seenTurns = new Set();
+      const seenRequests = new Set();
       const dedupedDrafts = mergedDrafts.filter((entry) => {
-        const identity = entry.turnKey || entry.draftId;
-        if (seenTurns.has(identity)) return false;
-        seenTurns.add(identity);
+        const identity = entry.requestKey || entry.draftId;
+        if (seenRequests.has(identity)) return false;
+        seenRequests.add(identity);
         return true;
       });
       draftPromptsByConversation.set(newKey, dedupedDrafts);
@@ -1068,8 +1073,10 @@ codexPlus.extension((ctx) => {
     const conversationKey = draftConversationKey();
     const turnKey = latestTurnKeyFromDom();
     if (!turnKey) return;
+    const requestKey = payload.requestKey || payload.draft?.requestKey || "";
     const entry = {
       draftId: payload.draftId || payload.draft.draftId,
+      requestKey,
       createdAt: payload.createdAt || new Date().toISOString(),
       conversationKey,
       turnKey,
@@ -1084,9 +1091,9 @@ codexPlus.extension((ctx) => {
         ...list.filter(
           (item) =>
             item.draftId !== entry.draftId &&
-            item.turnKey !== entry.turnKey,
+            (!requestKey || item.requestKey !== requestKey),
         ),
-      ].slice(0, 40),
+      ].slice(0, 100),
     );
     paintResultSlot();
   }
@@ -1146,6 +1153,7 @@ codexPlus.extension((ctx) => {
       h("div", { className: "qi-draft-message-actions" }, [edit, direct]),
     ]);
     card.setAttribute("data-qi-draft-id", entry.draftId);
+    if (entry.requestKey) card.setAttribute("data-qi-request-key", entry.requestKey);
     card.setAttribute("data-qi-draft-turn", entry.turnKey);
     return card;
   }
@@ -2273,7 +2281,16 @@ codexPlus.extension((ctx) => {
         createDownloadUrlElement(entry, 0, { compact: true }),
         h("div", { className: "qi-history-actions" }, [view, openFolder, download]),
       ]);
-      list.append(h("article", { className: "qi-history-card" }, [preview, info]));
+      list.append(
+        h(
+          "article",
+          {
+            className: "qi-history-card",
+            attrs: { "data-qi-history-id": entry.jobId },
+          },
+          [preview, info],
+        ),
+      );
     }
     const remaining = Math.max(0, historyTotal - historyEntries.length);
     const pagination = h("div", { className: "qi-history-pagination" }, [
@@ -2955,7 +2972,27 @@ codexPlus.extension((ctx) => {
       return;
     }
     try {
-      const data = await ctx.backend.call("saveDownload", { jobId: result.jobId, index });
+      let data = await ctx.backend.call("saveDownload", {
+        jobId: result.jobId,
+        index,
+        confirmed: false,
+      });
+      if (data?.requiresConfirmation) {
+        const answer = await ctx.ask({
+          title: "任务文件夹已有结果",
+          message: `任务目录“${data.directory}”中已有 ${data.existingFiles?.length || 1} 个文件。是否继续下载“${data.fileName}”？确认后只写入或覆盖本次下载文件，其他结果保留。`,
+          options: [
+            { value: "confirm", label: "继续下载" },
+            { value: "cancel", label: "取消" },
+          ],
+        });
+        if (answer?.value !== "confirm") return;
+        data = await ctx.backend.call("saveDownload", {
+          jobId: result.jobId,
+          index,
+          confirmed: true,
+        });
+      }
       ctx.toast(`图片已保存：${data.path}`, { type: "success" });
     } catch (error) {
       ctx.toast(error?.message || "保存图片失败", { type: "error" });
@@ -2969,9 +3006,37 @@ codexPlus.extension((ctx) => {
     }
     const images = result.images || [];
     try {
+      let confirmed = false;
+      let startIndex = 0;
       const saved = [];
-      for (let index = 0; index < images.length; index += 1) {
-        saved.push(await ctx.backend.call("saveDownload", { jobId: result.jobId, index }));
+      const firstPlan = await ctx.backend.call("saveDownload", {
+        jobId: result.jobId,
+        index: 0,
+        confirmed: false,
+      });
+      if (firstPlan?.requiresConfirmation) {
+        const answer = await ctx.ask({
+          title: "任务文件夹已有结果",
+          message: `任务目录“${firstPlan.directory}”中已有 ${firstPlan.existingFiles?.length || 1} 个文件。是否继续下载这 ${images.length} 张图片？确认后只写入或覆盖本次下载文件，其他结果保留。`,
+          options: [
+            { value: "confirm", label: "继续下载" },
+            { value: "cancel", label: "取消" },
+          ],
+        });
+        if (answer?.value !== "confirm") return;
+        confirmed = true;
+      } else {
+        saved.push(firstPlan);
+        startIndex = 1;
+      }
+      for (let index = startIndex; index < images.length; index += 1) {
+        saved.push(
+          await ctx.backend.call("saveDownload", {
+            jobId: result.jobId,
+            index,
+            confirmed,
+          }),
+        );
       }
       const directory = saved[0]?.directory || "";
       ctx.toast(
@@ -3314,7 +3379,41 @@ codexPlus.extension((ctx) => {
     }
   }
 
+  function captureHistoryScrollAnchor() {
+    if (!state.panelOpen || state.stage !== "history") return null;
+    const body = panel.querySelector(".qi-body");
+    if (!body) return null;
+    const bodyRect = body.getBoundingClientRect();
+    const cards = [...body.querySelectorAll(".qi-history-card[data-qi-history-id]")];
+    const anchor = cards.find((card) => card.getBoundingClientRect().bottom > bodyRect.top + 1);
+    return {
+      scrollTop: body.scrollTop,
+      jobId: anchor?.getAttribute("data-qi-history-id") || "",
+      offsetTop: anchor ? anchor.getBoundingClientRect().top - bodyRect.top : 0,
+    };
+  }
+
+  function restoreHistoryScrollAnchor(anchor) {
+    if (!anchor || !state.panelOpen || state.stage !== "history") return;
+    const body = panel.querySelector(".qi-body");
+    if (!body) return;
+    if (anchor.jobId) {
+      const card = [...body.querySelectorAll(".qi-history-card[data-qi-history-id]")].find(
+        (item) => item.getAttribute("data-qi-history-id") === anchor.jobId,
+      );
+      if (card) {
+        const bodyRect = body.getBoundingClientRect();
+        const currentOffset = card.getBoundingClientRect().top - bodyRect.top;
+        body.scrollTop += currentOffset - anchor.offsetTop;
+        return;
+      }
+    }
+    body.scrollTop = anchor.scrollTop;
+  }
+
   function renderPanel() {
+    const historyScrollAnchor =
+      state.panelOpen && state.stage === "history" ? captureHistoryScrollAnchor() : null;
     normalizeState();
     panel.innerHTML = "";
     panel.append(renderHeader());
@@ -3334,6 +3433,10 @@ codexPlus.extension((ctx) => {
       body.append(...renderResultBody());
     }
     panel.append(body, renderFooter());
+    if (historyScrollAnchor) {
+      restoreHistoryScrollAnchor(historyScrollAnchor);
+      ctx.setTimeout(() => restoreHistoryScrollAnchor(historyScrollAnchor), 0);
+    }
     positionPanel();
     saveConversationPanelSnapshot();
   }
@@ -3705,22 +3808,43 @@ codexPlus.extension((ctx) => {
   }
 
   function clearPlusMenuActive() {
-    for (const element of document.querySelectorAll(".qi-menu-active")) {
+    const root = findOpenPlusMenuRoot();
+    const items = root
+      ? [...root.querySelectorAll('[data-list-navigation-item="true"]')]
+      : [];
+    for (const element of [...items, ...document.querySelectorAll(".qi-menu-active")]) {
       element.classList.remove("qi-menu-active");
+      element.removeAttribute("aria-current");
     }
-    document.getElementById(PLUS_ITEM_ID)?.classList.remove("is-active");
+    const plusItem = document.getElementById(PLUS_ITEM_ID);
+    plusItem?.classList.remove("is-active");
+    plusItem?.removeAttribute("aria-current");
+    if (document.activeElement?.closest?.('[data-list-navigation-item="true"]')) {
+      document.activeElement.blur();
+    }
     plusMenuActiveElement = null;
     plusMenuActiveKey = "";
   }
 
   function setPlusMenuActive(item, options = {}) {
     if (!item) return;
-    for (const element of document.querySelectorAll(".qi-menu-active")) {
+    const root = findOpenPlusMenuRoot();
+    const items = root
+      ? [...root.querySelectorAll('[data-list-navigation-item="true"]')]
+      : [item];
+    for (const element of items) {
       element.classList.remove("qi-menu-active");
+      element.classList.remove("is-active");
+      if (element !== item) element.removeAttribute("aria-current");
     }
-    document.getElementById(PLUS_ITEM_ID)?.classList.remove("is-active");
     item.classList.add("qi-menu-active");
+    item.setAttribute("aria-current", "true");
     if (item.id === PLUS_ITEM_ID) item.classList.add("is-active");
+    else item.classList.remove("is-active");
+    const focusedItem = document.activeElement?.closest?.('[data-list-navigation-item="true"]');
+    if (focusedItem && focusedItem !== item) {
+      document.activeElement.blur();
+    }
     plusMenuActiveElement = item;
     plusMenuActiveKey = plusMenuItemKey(item);
     if (options.scroll) item.scrollIntoView({ block: "nearest" });
@@ -3740,7 +3864,9 @@ codexPlus.extension((ctx) => {
       clearPlusMenuActive();
       return;
     }
-    const active = document.activeElement?.closest?.('[data-list-navigation-item="true"]');
+    const active =
+      items.find((item) => item.getAttribute("aria-current") === "true") ||
+      document.activeElement?.closest?.('[data-list-navigation-item="true"]');
     if (active && items.includes(active)) setPlusMenuActive(active);
   }
 

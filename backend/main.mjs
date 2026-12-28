@@ -6,6 +6,8 @@ import { spawn } from "node:child_process";
 
 const DASHSCOPE_PATH = "/api/v1/services/aigc/multimodal-generation/generation";
 const RESULT_DOWNLOAD_TTL_MS = 24 * 60 * 60 * 1000;
+const DRAFT_REQUEST_KEY_PATTERN = /^[0-9a-f]{32}$/;
+const PREPARED_REQUEST_LIMIT = 100;
 const ALLOWED_MIME = new Set([
   "image/jpeg",
   "image/png",
@@ -261,10 +263,24 @@ function openSystemFileManager(directory, selectedPath = "") {
 }
 
 export default (ctx) => {
-  const resultsDir = path.join(ctx.dataDir, "results");
-  const historyFile = path.join(resultsDir, "history.json");
+  const historyDir = path.join(ctx.dataDir, "results");
+  const historyFile = path.join(historyDir, "history.json");
+  const resultsDir = path.resolve(ctx.__testResultsRoot || resolveConfiguredResultsRoot());
   const activeJobs = new Map();
-  const preparedDrafts = new Map();
+  const preparedRequests = new Map();
+
+  function resolveConfiguredResultsRoot() {
+    let configured = safeText(ctx.config?.downloadDirectory, 2000).replace(/^["']|["']$/g, "");
+    if (configured.startsWith("~/") || configured.startsWith("~\\")) {
+      configured = path.join(os.homedir(), configured.slice(2));
+    }
+    if (configured && !path.isAbsolute(configured)) {
+      throw new Error("图片保存位置必须是绝对文件夹路径");
+    }
+    const directory = configured || path.join(os.homedir(), "Pictures", "Codex++", "qwen");
+    fs.mkdirSync(directory, { recursive: true });
+    return directory;
+  }
 
   function status() {
     let endpointMode = "missing-key";
@@ -293,6 +309,10 @@ export default (ctx) => {
   }
 
   function prepareDraft(args = {}) {
+    const requestKey = String(args.requestKey ?? "").trim();
+    if (!DRAFT_REQUEST_KEY_PATTERN.test(requestKey)) {
+      throw new Error("requestKey 必须是随机生成的 32 位小写十六进制字符串");
+    }
     const modelId = safeText(args.modelId || "qwen-image-2.1-pro", 80);
     const capability = MODELS[modelId];
     if (!capability) throw new Error("不支持的 Qwen-Image 模型");
@@ -392,10 +412,49 @@ export default (ctx) => {
       capability,
     );
 
+    const requestFingerprint = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          modelId,
+          mode,
+          sizePreset,
+          customWidth,
+          customHeight,
+          n,
+          promptExtend,
+          promptExtendMode,
+          enableThinking,
+          negativePrompt,
+          seed,
+          watermark,
+          prompt,
+          references: references.map((reference) => ({
+            name: reference.name,
+            size: reference.size,
+            type: reference.type,
+            dataUrl: reference.dataUrl,
+          })),
+        }),
+      )
+      .digest("hex");
+    const existingRequest = preparedRequests.get(requestKey);
+    if (existingRequest) {
+      if (existingRequest.fingerprint !== requestFingerprint) {
+        throw new Error("该 requestKey 已用于另一份不同参数的草稿；新请求必须生成新的 32 位随机 requestKey");
+      }
+      return {
+        ...existingRequest.response,
+        deduplicated: true,
+        message: "检测到完全相同的 requestKey 与草稿参数，已复用原草稿，未重复显示确认消息框。",
+      };
+    }
+
     const draftId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
     const draft = {
       draftId,
+      requestKey,
       createdAt,
       modelId,
       mode,
@@ -414,6 +473,7 @@ export default (ctx) => {
     };
     const summary = {
       draftId,
+      requestKey,
       modelId,
       mode,
       size: size || "auto",
@@ -424,10 +484,8 @@ export default (ctx) => {
       referenceCount: references.length,
       prompt,
     };
-    preparedDrafts.set(draftId, draft);
-    if (preparedDrafts.size > 20) preparedDrafts.delete(preparedDrafts.keys().next().value);
-    ctx.emit("draft/prepared", { draftId, createdAt, draft, summary });
-    return {
+    const response = {
+      requestKey,
       draftId,
       createdAt,
       draft: {
@@ -436,6 +494,21 @@ export default (ctx) => {
       },
       summary,
       message: "参数已填写并在当前 Codex 会话中显示确认消息框。用户可以选择直接生成，或打开插件继续修改。",
+    };
+    preparedRequests.set(requestKey, {
+      fingerprint: requestFingerprint,
+      requestKey,
+      draftId,
+      createdAt,
+      response,
+    });
+    while (preparedRequests.size > PREPARED_REQUEST_LIMIT) {
+      preparedRequests.delete(preparedRequests.keys().next().value);
+    }
+    ctx.emit("draft/prepared", { requestKey, draftId, createdAt, draft, summary });
+    return {
+      ...response,
+      deduplicated: false,
     };
   }
 
@@ -463,13 +536,25 @@ export default (ctx) => {
     return Number.isFinite(createdAt) ? createdAt + RESULT_DOWNLOAD_TTL_MS : 0;
   }
 
+  function ensureResultFile(item, image) {
+    const safeName = path.basename(String(image?.file || ""));
+    if (!safeName) throw new Error("没有找到对应图片文件");
+    const directory = path.join(resultsDir, item.jobId);
+    const file = path.join(directory, safeName);
+    if (fs.existsSync(file)) return file;
+    const legacy = path.join(historyDir, item.jobId, safeName);
+    if (!fs.existsSync(legacy)) throw new Error("结果文件已被清理");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.copyFileSync(legacy, file, fs.constants.COPYFILE_EXCL);
+    return file;
+  }
+
   function readResultImage(history, jobId, index) {
     const item = history.find((entry) => entry?.jobId === jobId);
     if (!item) throw new Error("没有找到这次生成记录");
     const image = item.images?.[Number(index)];
     if (!image) throw new Error("没有找到对应图片");
-    const file = path.join(resultsDir, jobId, path.basename(String(image.file || "")));
-    if (!fs.existsSync(file)) throw new Error("结果文件已被清理");
+    const file = ensureResultFile(item, image);
     const buffer = fs.readFileSync(file);
     return {
       item,
@@ -494,29 +579,15 @@ export default (ctx) => {
   }
 
   function resolveDownloadDirectory() {
-    let configured = safeText(ctx.config?.downloadDirectory, 1200).replace(/^["']|["']$/g, "");
-    if (configured.startsWith("~/") || configured.startsWith("~\\")) {
-      configured = path.join(os.homedir(), configured.slice(2));
-    }
-    const directory = configured || path.join(os.homedir(), "Downloads");
-    if (!path.isAbsolute(directory)) {
-      throw new Error("下载位置必须填写绝对文件夹路径");
-    }
-    fs.mkdirSync(directory, { recursive: true });
-    return path.resolve(directory);
+    fs.mkdirSync(resultsDir, { recursive: true });
+    return resultsDir;
   }
 
-  function uniqueDestination(directory, modelId, jobId, index, sourceFileName) {
+  function downloadTargetName(modelId, jobId, index, sourceFileName) {
     const extension = path.extname(sourceFileName) || ".png";
     const safeModel = safeText(modelId, 60).replace(/[^A-Za-z0-9._-]/g, "_") || "qwen-image";
     const base = `${safeModel}_${safeText(jobId, 16)}_${String(index + 1).padStart(2, "0")}`;
-    let destination = path.join(directory, `${base}${extension}`);
-    let suffix = 2;
-    while (fs.existsSync(destination)) {
-      destination = path.join(directory, `${base} (${suffix})${extension}`);
-      suffix += 1;
-    }
-    return destination;
+    return `${base}${extension}`;
   }
 
   function uniqueMaskDestination(directory) {
@@ -686,18 +757,34 @@ export default (ctx) => {
       return { dataUrl: image.dataUrl, fileName: image.fileName, expiresAt: image.expiresAt };
     },
 
-    saveDownload({ jobId, index = 0 }) {
+    saveDownload({ jobId, index = 0, confirmed = false }) {
       const image = readDownloadableImage(jobId, index);
-      const directory = resolveDownloadDirectory();
-      const destination = uniqueDestination(
-        directory,
+      const directory = path.join(resolveDownloadDirectory(), image.item.jobId);
+      fs.mkdirSync(directory, { recursive: true });
+      const targetName = downloadTargetName(
         image.item.modelId,
         image.item.jobId,
         Number(index),
         image.fileName,
       );
-      fs.writeFileSync(destination, image.buffer, { flag: "wx" });
+      const destination = path.join(directory, targetName);
+      const existingFiles = fs
+        .readdirSync(directory, { withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => entry.name);
+      if (confirmed !== true && existingFiles.length) {
+        return {
+          requiresConfirmation: true,
+          directory,
+          path: destination,
+          fileName: targetName,
+          existingFiles,
+          expiresAt: image.expiresAt,
+        };
+      }
+      fs.writeFileSync(destination, image.buffer);
       return {
+        requiresConfirmation: false,
         path: destination,
         directory,
         fileName: path.basename(destination),
@@ -714,7 +801,8 @@ export default (ctx) => {
         throw new Error("蒙版 PNG 数据无效");
       }
       if (parsed.buffer.length > 64 * 1024 * 1024) throw new Error("蒙版文件异常过大");
-      const directory = resolveDownloadDirectory();
+      const directory = path.join(resolveDownloadDirectory(), "masks");
+      fs.mkdirSync(directory, { recursive: true });
       const destination = uniqueMaskDestination(directory);
       fs.writeFileSync(destination, parsed.buffer, { flag: "wx" });
       return {
@@ -741,12 +829,10 @@ export default (ctx) => {
       const history = readHistory(historyFile);
       const item = history.find((entry) => entry?.jobId === safeJob);
       if (!item) throw new Error("没有找到这次生成记录");
-      const directory = path.resolve(path.join(resultsDir, item.jobId));
-      if (!fs.existsSync(directory) || !fs.statSync(directory).isDirectory()) {
-        throw new Error("生成结果文件夹不存在");
-      }
+      const directory = path.join(resultsDir, item.jobId);
       const firstImage = item.images?.[0];
-      const candidate = firstImage?.file ? path.join(directory, path.basename(String(firstImage.file))) : "";
+      const candidate = firstImage ? ensureResultFile(item, firstImage) : "";
+      fs.mkdirSync(directory, { recursive: true });
       const selectedPath = candidate && fs.existsSync(candidate) ? candidate : "";
       await openSystemFileManager(directory, selectedPath);
       return {
