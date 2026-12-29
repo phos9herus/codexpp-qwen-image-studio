@@ -148,6 +148,11 @@ codexPlus.extension((ctx) => {
   let historyHasMore = false;
   let historyError = "";
   let historyViewResult = null;
+  let historyManaging = false;
+  const historySelectedIds = new Set();
+  let deleteConfirmationJobIds = [];
+  let preservedUrlEntries = [];
+  let preservedUrlError = "";
   let resultDetailBackStage = "home";
   let activeConversationKey = "";
   let lastConversationTitle = "";
@@ -464,6 +469,9 @@ codexPlus.extension((ctx) => {
     state.stage = "home";
     state.step = 0;
     historyViewResult = null;
+    historyManaging = false;
+    historySelectedIds.clear();
+    deleteConfirmationJobIds = [];
     resultDetailBackStage = "home";
     renderPanel();
     if (!options.skipHistory) void refreshHistory();
@@ -555,6 +563,8 @@ codexPlus.extension((ctx) => {
       .qi-history-heading .qi-section-desc { margin-bottom:12px; }
       .qi-history-list { display:grid; gap:10px; }
       .qi-history-card { display:grid; grid-template-columns:190px minmax(0,1fr); gap:13px; padding:11px; border:1px solid var(--qi-border); border-radius:14px; background:color-mix(in srgb,var(--qi-text) 2.5%,transparent); }
+      .qi-history-card.is-managing { cursor:pointer; }
+      .qi-history-card.is-selected { border-color:color-mix(in srgb,var(--qi-accent) 60%,var(--qi-border)); background:color-mix(in srgb,var(--qi-accent) 7%,transparent); box-shadow:0 0 0 1px color-mix(in srgb,var(--qi-accent) 20%,transparent); }
       .qi-history-preview { position:relative; width:190px; height:142px; display:grid; place-items:center; overflow:hidden; padding:0; border:1px solid var(--qi-border); border-radius:11px; background:var(--qi-subtle); cursor:zoom-in; }
       .qi-history-preview:hover { border-color:var(--qi-accent); }
       .qi-history-preview img { width:100%; height:100%; object-fit:contain; display:block; }
@@ -570,11 +580,28 @@ codexPlus.extension((ctx) => {
       .qi-history-expiry.is-expired { color:var(--qi-danger); }
       .qi-history-actions { display:flex; align-items:center; gap:7px; margin-top:2px; }
       .qi-history-actions .qi-button { height:30px; padding:0 10px; font-size:11px; }
+      .qi-history-select { display:inline-flex; align-items:center; gap:6px; width:max-content; margin-bottom:2px; color:var(--qi-muted); font-size:10.5px; font-weight:600; cursor:pointer; user-select:none; }
+      .qi-history-select input { width:15px; height:15px; margin:0; accent-color:var(--qi-accent); cursor:pointer; }
+      .qi-history-heading-actions { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:7px; }
+      .qi-history-heading-actions .qi-button { height:31px; padding:0 10px; font-size:11px; }
+      .qi-button.is-danger { color:var(--qi-danger); border-color:color-mix(in srgb,var(--qi-danger) 34%,var(--qi-border)); }
+      .qi-button.is-danger:hover:not(:disabled) { background:color-mix(in srgb,var(--qi-danger) 9%,transparent); }
       .qi-history-pagination { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:12px; padding:10px 12px; border:1px solid var(--qi-border); border-radius:12px; color:var(--qi-muted); background:var(--qi-subtle); font-size:11px; }
       .qi-history-pagination .qi-button { height:31px; padding:0 10px; font-size:11px; }
       .qi-history-pagination-done { color:var(--qi-success); font-weight:600; }
       .qi-history-state { min-height:180px; display:flex; align-items:center; justify-content:center; gap:9px; color:var(--qi-muted); }
       .qi-history-empty { min-height:220px; display:grid; place-items:center; align-content:center; gap:7px; color:var(--qi-muted); text-align:center; }
+      .qi-preserved-urls { display:grid; gap:8px; margin-top:18px; padding-top:16px; border-top:1px solid var(--qi-border); }
+      .qi-preserved-urls h3 { margin:0; font-size:12.5px; }
+      .qi-preserved-urls > p { margin:0; color:var(--qi-muted); font-size:11px; line-height:1.55; }
+      .qi-preserved-url-list { display:grid; gap:7px; }
+      .qi-preserved-url-row { display:grid; gap:5px; padding:9px 10px; border:1px solid var(--qi-border); border-radius:11px; background:color-mix(in srgb,var(--qi-text) 2.5%,transparent); }
+      .qi-preserved-url-head { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--qi-muted); font-size:10.5px; }
+      .qi-delete-confirm-backdrop { position:fixed; inset:0; z-index:2400; display:grid; place-items:center; padding:24px; background:rgba(4,7,13,.58); backdrop-filter:blur(5px); -webkit-app-region:no-drag; }
+      .qi-delete-confirm { width:min(520px,calc(100vw - 40px)); padding:20px; border:1px solid var(--qi-border); border-radius:16px; color:var(--qi-text); background:var(--qi-surface-solid); box-shadow:0 20px 70px rgba(0,0,0,.42); }
+      .qi-delete-confirm h3 { margin:0 0 10px; font-size:16px; }
+      .qi-delete-confirm p { margin:0; color:var(--qi-muted); font-size:12.5px; line-height:1.65; }
+      .qi-delete-confirm-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:18px; }
       .qi-history-empty svg { width:34px; height:34px; }
       .qi-history-empty strong { color:var(--qi-text); font-size:14px; }
       .qi-history-empty span { font-size:11.5px; }
@@ -1914,13 +1941,31 @@ codexPlus.extension((ctx) => {
   }
 
   function downloadExpiresAt(result) {
+    const declared = Date.parse(result?.downloadExpiresAt || "");
+    if (Number.isFinite(declared) && declared > 0) return declared;
     const createdAt = Date.parse(result?.createdAt || "");
     return Number.isFinite(createdAt) ? createdAt + RESULT_DOWNLOAD_TTL_MS : 0;
+  }
+
+  function validDownloadUrl(value) {
+    const text = String(value || "").trim();
+    if (!text) return "";
+    try {
+      const url = new URL(text);
+      return url.protocol === "https:" || url.protocol === "http:" ? text : "";
+    } catch {
+      return "";
+    }
   }
 
   function isDownloadAvailable(result) {
     const expiresAt = downloadExpiresAt(result);
     return Boolean(expiresAt && Date.now() < expiresAt);
+  }
+
+  function isPreservedUrlAvailable(entry) {
+    const expiresAt = Date.parse(entry?.downloadExpiresAt || "");
+    return Boolean(Number.isFinite(expiresAt) && Date.now() < expiresAt);
   }
 
   function downloadRemainingLabel(result) {
@@ -1931,26 +1976,88 @@ codexPlus.extension((ctx) => {
     return `下载有效：剩余 ${hours} 小时 ${minutes} 分钟`;
   }
 
+  function preservedUrlRemainingLabel(entry) {
+    const remaining = Date.parse(entry?.downloadExpiresAt || "") - Date.now();
+    if (remaining <= 0) return "URL 已过期";
+    const hours = Math.floor(remaining / 3600000);
+    const minutes = Math.max(0, Math.ceil((remaining % 3600000) / 60000));
+    return `URL 仍有效：剩余 ${hours} 小时 ${minutes} 分钟`;
+  }
+
   let historyRefreshPromise = null;
+  let historyRefreshAll = false;
   let historyLoadMorePromise = null;
+
+  async function loadAllHistoryRecords() {
+    const items = [];
+    const seen = new Set();
+    let offset = 0;
+    let total = 0;
+    for (let pageNumber = 0; pageNumber < 200; pageNumber += 1) {
+      const page = await ctx.backend.call("getHistoryPage", { offset, limit: 500 });
+      const pageItems = Array.isArray(page?.items) ? page.items : [];
+      for (const item of pageItems) {
+        if (!item?.jobId || seen.has(item.jobId)) continue;
+        seen.add(item.jobId);
+        items.push(item);
+      }
+      total = Math.max(total, Number(page?.total) || items.length);
+      offset += pageItems.length;
+      if (!pageItems.length || !page?.hasMore || offset >= total) break;
+    }
+    return { items, total: Math.max(total, items.length) };
+  }
+
+  async function loadPreservedUrls() {
+    preservedUrlError = "";
+    try {
+      const response = await ctx.backend.call("getPreservedUrls");
+      preservedUrlEntries = Array.isArray(response?.items) ? response.items : [];
+    } catch (error) {
+      preservedUrlEntries = [];
+      preservedUrlError = error?.message || "读取已保留 URL 失败";
+    }
+  }
+
   async function refreshHistory(options = {}) {
     if (historyLoadingMore && historyLoadMorePromise) return historyLoadMorePromise;
-    if (historyRefreshPromise) return historyRefreshPromise;
+    const loadAll = options.all === true || historyManaging;
+    if (historyRefreshPromise && historyRefreshAll && !loadAll) return historyRefreshPromise;
+    if (historyRefreshPromise) {
+      try {
+        await historyRefreshPromise;
+      } catch {
+        // Start the requested refresh mode after the earlier attempt settles.
+      }
+      if (historyRefreshPromise) return historyRefreshPromise;
+    }
     const reset = options.reset === true;
     const desiredLimit = reset
       ? HISTORY_PAGE_SIZE
       : Math.max(HISTORY_PAGE_SIZE, Math.min(500, historyEntries.length));
     historyRefreshPromise = (async () => {
+      historyRefreshAll = loadAll;
       historyLoading = true;
       historyError = "";
       try {
-        const page = await ctx.backend.call("getHistoryPage", {
-          offset: 0,
-          limit: desiredLimit,
-        });
-        historyEntries = Array.isArray(page?.items) ? page.items : [];
-        historyTotal = Math.max(0, Number(page?.total) || historyEntries.length);
-        historyHasMore = Boolean(page?.hasMore);
+        if (loadAll) {
+          const complete = await loadAllHistoryRecords();
+          historyEntries = complete.items;
+          historyTotal = complete.total;
+          historyHasMore = false;
+        } else {
+          const page = await ctx.backend.call("getHistoryPage", {
+            offset: 0,
+            limit: desiredLimit,
+          });
+          historyEntries = Array.isArray(page?.items) ? page.items : [];
+          historyTotal = Math.max(0, Number(page?.total) || historyEntries.length);
+          historyHasMore = Boolean(page?.hasMore);
+        }
+        const availableIds = new Set(historyEntries.map((entry) => entry?.jobId));
+        for (const selectedId of [...historySelectedIds]) {
+          if (!availableIds.has(selectedId)) historySelectedIds.delete(selectedId);
+        }
         historyLoaded = true;
       } catch (error) {
         historyError = error?.message || "读取生成记录失败";
@@ -1962,6 +2069,7 @@ codexPlus.extension((ctx) => {
       await historyRefreshPromise;
     } finally {
       historyRefreshPromise = null;
+      historyRefreshAll = false;
     }
     if (state.panelOpen && (state.stage === "home" || state.stage === "history")) renderPanel();
   }
@@ -2024,10 +2132,131 @@ codexPlus.extension((ctx) => {
 
   async function enterHistoryView() {
     state.stage = "history";
+    historyManaging = false;
+    historySelectedIds.clear();
+    deleteConfirmationJobIds = [];
     historyViewResult = null;
     renderPanel();
-    await refreshHistory({ reset: !historyLoaded });
+    await refreshHistory({ reset: !historyLoaded, all: false });
+    await Promise.all([hydrateHistoryPreviews(), loadPreservedUrls()]);
+    if (state.panelOpen && state.stage === "history") renderPanel();
+  }
+
+  async function enterHistoryManagement() {
+    historyManaging = true;
+    historySelectedIds.clear();
+    deleteConfirmationJobIds = [];
+    renderPanel();
+    await Promise.all([refreshHistory({ all: true }), loadPreservedUrls()]);
     await hydrateHistoryPreviews();
+    if (state.panelOpen && state.stage === "history") renderPanel();
+  }
+
+  function exitHistoryManagement() {
+    historyManaging = false;
+    historySelectedIds.clear();
+    deleteConfirmationJobIds = [];
+    if (state.panelOpen && state.stage === "history") renderPanel();
+  }
+
+  function toggleHistorySelection(jobId) {
+    if (!historyManaging || !jobId) return;
+    if (historySelectedIds.has(jobId)) historySelectedIds.delete(jobId);
+    else historySelectedIds.add(jobId);
+    renderPanel();
+  }
+
+  function toggleSelectAllHistory() {
+    if (!historyManaging) return;
+    const allIds = historyEntries.map((entry) => entry?.jobId).filter(Boolean);
+    const allSelected = allIds.length > 0 && allIds.every((jobId) => historySelectedIds.has(jobId));
+    historySelectedIds.clear();
+    if (!allSelected) {
+      for (const jobId of allIds) historySelectedIds.add(jobId);
+    }
+    renderPanel();
+  }
+
+  function deleteSelectedHistory() {
+    if (!historyManaging) return;
+    const jobIds = historyEntries
+      .map((entry) => entry?.jobId)
+      .filter((jobId) => jobId && historySelectedIds.has(jobId));
+    if (!jobIds.length) {
+      ctx.toast("请先选择要删除的生成记录", { type: "info" });
+      return;
+    }
+    deleteConfirmationJobIds = jobIds;
+    renderPanel();
+  }
+
+  function cancelDeleteHistory() {
+    deleteConfirmationJobIds = [];
+    if (state.panelOpen && state.stage === "history") renderPanel();
+  }
+
+  async function confirmDeleteHistory() {
+    const jobIds = deleteConfirmationJobIds.slice();
+    if (!jobIds.length) return;
+    try {
+      const result = await ctx.backend.call("deleteHistory", { jobIds });
+      deleteConfirmationJobIds = [];
+      historySelectedIds.clear();
+      await Promise.all([
+        refreshHistory({ all: true }),
+        loadPreservedUrls(),
+      ]);
+      if (lastResult && result?.deletedIds?.includes(lastResult.jobId)) lastResult = null;
+      if (historyViewResult && result?.deletedIds?.includes(historyViewResult.jobId)) {
+        historyViewResult = null;
+      }
+      ctx.toast(
+        `已删除 ${result?.deletedCount || jobIds.length} 条记录${
+          result?.preservedUrlCount
+            ? `，已保留 ${result.preservedUrlCount} 条有效 URL`
+            : ""
+        }`,
+        { type: "success" },
+      );
+      if (state.panelOpen && state.stage === "history") renderPanel();
+    } catch (error) {
+      ctx.toast(error?.message || "删除生成记录失败", { type: "error" });
+      if (state.panelOpen && state.stage === "history") renderPanel();
+    }
+  }
+
+  function renderDeleteConfirmation() {
+    const count = deleteConfirmationJobIds.length;
+    if (!count) return null;
+    const backdrop = h("div", { className: "qi-delete-confirm-backdrop" }, [
+      h(
+        "section",
+        {
+          className: "qi-delete-confirm",
+          ariaLabel: "删除生成记录",
+          attrs: { role: "dialog", "aria-modal": "true" },
+        },
+        [
+          h("h3", { text: "删除生成记录" }),
+          h("p", {
+            text: `将删除选中的 ${count} 条生成记录，并移除对应任务文件夹中的本地结果。若记录含仍在 24 小时有效期内的下载 URL，该 URL 会单独保留；过期 URL 不保留。此操作无法撤销。`,
+          }),
+          h("div", { className: "qi-delete-confirm-actions" }, [
+            button("取消", "qi-button", cancelDeleteHistory),
+            button(
+              `删除 ${count} 条`,
+              "qi-button is-danger",
+              () => void confirmDeleteHistory(),
+              { icon: "trash" },
+            ),
+          ]),
+        ],
+      ),
+    ]);
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) cancelDeleteHistory();
+    });
+    return backdrop;
   }
 
   function renderHeader() {
@@ -2199,6 +2428,77 @@ codexPlus.extension((ctx) => {
     void hydrateSavedImages(result);
   }
 
+  function renderPreservedUrlsSection() {
+    if (!preservedUrlEntries.length && !preservedUrlError) return null;
+    const list = h("div", { className: "qi-preserved-url-list" });
+    for (const entry of preservedUrlEntries) {
+      const active = isPreservedUrlAvailable(entry);
+      for (const image of entry.images || []) {
+        const url = validDownloadUrl(image?.sourceUrl);
+        if (!url) continue;
+        const available = active && Boolean(url);
+        const copyButton = available
+          ? button(
+              "复制",
+              "qi-url-copy",
+              () => void copyTextWithFeedback(url, "已复制保留的下载 URL"),
+              { icon: "copy", title: "复制保留的下载 URL" },
+            )
+          : null;
+        list.append(
+          h("div", { className: "qi-preserved-url-row" }, [
+            h("div", { className: "qi-preserved-url-head" }, [
+              h("span", {
+                text: `任务 ${entry.jobId} · 生成于 ${formatHistoryTime(entry.createdAt)}`,
+              }),
+              h("span", {
+                className: active ? "qi-history-expiry" : "qi-history-expiry is-expired",
+                text: preservedUrlRemainingLabel(entry),
+              }),
+            ]),
+            h("div", { className: "qi-download-url is-compact" }, [
+              h("span", {
+                className: "qi-download-url-label",
+                text: `图 ${Number(image.index) + 1 || 1} URL`,
+              }),
+              available
+                ? h("a", {
+                    className: "qi-download-url-link",
+                    text: url,
+                    title: url,
+                    attrs: {
+                      href: url,
+                      target: "_blank",
+                      rel: "noopener noreferrer",
+                    },
+                  })
+                : h("span", {
+                    className: "qi-download-url-expired",
+                    text: "下载 URL 已超过 24 小时有效期",
+                  }),
+              copyButton,
+            ]),
+          ]),
+        );
+      }
+    }
+    return h("section", { className: "qi-preserved-urls" }, [
+      h("h3", { text: "已删除记录保留的 URL" }),
+      h("p", {
+        text: preservedUrlEntries.length
+          ? "原记录与本地图片已删除；这里只保留删除时仍处于 24 小时有效期内的临时下载 URL。"
+          : "读取已保留 URL 失败；本地已删除的生成记录不会因此恢复。",
+      }),
+      preservedUrlError
+        ? h("div", { className: "qi-info-banner" }, [
+            icon("warning"),
+            h("span", { text: preservedUrlError }),
+          ])
+        : null,
+      list.children.length ? list : null,
+    ]);
+  }
+
   function renderHistoryBody() {
     if (historyLoading && !historyEntries.length) {
       return [
@@ -2223,7 +2523,8 @@ codexPlus.extension((ctx) => {
           h("strong", { text: "还没有生成记录" }),
           h("span", { text: "完成一次 Qwen Image 生成后，结果会出现在这里。" }),
         ]),
-      ];
+        renderPreservedUrlsSection(),
+      ].filter(Boolean);
     }
 
     const list = h("div", { className: "qi-history-list" });
@@ -2232,17 +2533,21 @@ codexPlus.extension((ctx) => {
       const image = entry.images?.[0];
       const previewSource = image?.localDataUrl || image?.sourceUrl || "";
       const available = isDownloadAvailable(entry);
+      const selected = historyManaging && historySelectedIds.has(entry.jobId);
       const preview = h("button", {
         type: "button",
         className: "qi-history-preview",
-        ariaLabel: "查看生成记录",
+        ariaLabel: historyManaging ? "选择生成记录" : "查看生成记录",
       }, [
         previewSource
           ? h("img", { attrs: { src: previewSource, alt: "生成记录预览", loading: "lazy" } })
           : h("span", { className: "qi-history-preview-placeholder" }, icon("image")),
         h("span", { className: "qi-history-count", text: `${entry.images?.length || 0} 张` }),
       ]);
-      preview.addEventListener("click", () => openImageViewer(entry, 0, previewSource));
+      preview.addEventListener("click", () => {
+        if (historyManaging) toggleHistorySelection(entry.jobId);
+        else openImageViewer(entry, 0, previewSource);
+      });
 
       const download = h("button", {
         type: "button",
@@ -2267,7 +2572,20 @@ codexPlus.extension((ctx) => {
         () => void openResultFolder(entry),
         { icon: "folder", title: "在文件资源管理器中定位该次生成的结果图片" },
       );
+      const selection = h("label", { className: "qi-history-select" }, [
+        h("input", {
+          type: "checkbox",
+          ariaLabel: selected ? "取消选择这条生成记录" : "选择这条生成记录",
+        }),
+        h("span", { text: selected ? "已选择" : "选择记录" }),
+      ]);
+      const checkbox = selection.querySelector("input");
+      if (checkbox) {
+        checkbox.checked = selected;
+        checkbox.addEventListener("change", () => toggleHistorySelection(entry.jobId));
+      }
       const info = h("div", { className: "qi-history-info" }, [
+        historyManaging ? selection : null,
         h("div", { className: "qi-history-model-row" }, [
           h("strong", { text: model?.name || entry.modelId }),
           h("span", { className: "qi-badge", text: historyModeLabel(entry) }),
@@ -2279,35 +2597,93 @@ codexPlus.extension((ctx) => {
           text: downloadRemainingLabel(entry),
         }),
         createDownloadUrlElement(entry, 0, { compact: true }),
-        h("div", { className: "qi-history-actions" }, [view, openFolder, download]),
+        historyManaging
+          ? h("div", {
+              className: "qi-help",
+              text: "点击卡片、预览图或复选框切换选择；管理模式下不显示单条操作。",
+            })
+          : h("div", { className: "qi-history-actions" }, [view, openFolder, download]),
       ]);
-      list.append(
-        h(
-          "article",
-          {
-            className: "qi-history-card",
-            attrs: { "data-qi-history-id": entry.jobId },
-          },
-          [preview, info],
-        ),
+      const card = h(
+        "article",
+        {
+          className: `qi-history-card${historyManaging ? " is-managing" : ""}${selected ? " is-selected" : ""}`,
+          attrs: { "data-qi-history-id": entry.jobId },
+        },
+        [preview, info],
       );
+      if (historyManaging) {
+        card.addEventListener("click", (event) => {
+          if (event.target.closest?.("button, a, input, label")) return;
+          toggleHistorySelection(entry.jobId);
+        });
+      }
+      list.append(card);
     }
     const remaining = Math.max(0, historyTotal - historyEntries.length);
-    const pagination = h("div", { className: "qi-history-pagination" }, [
-      h("span", {
-        text: `已显示 ${historyEntries.length} / ${historyTotal} 条`,
-      }),
-      remaining > 0 || historyHasMore
+    const allSelected =
+      historyEntries.length > 0 &&
+      historyEntries.every((entry) => entry?.jobId && historySelectedIds.has(entry.jobId));
+    const pagination = historyManaging
+      ? h("div", { className: "qi-history-pagination" }, [
+          h("span", { text: "管理模式已载入全部记录；可全选后一次删除。" }),
+          h("span", {
+            className: "qi-history-pagination-done",
+            text: `已选择 ${historySelectedIds.size} / ${historyEntries.length} 条`,
+          }),
+        ])
+      : h("div", { className: "qi-history-pagination" }, [
+          h("span", {
+            text: `已显示 ${historyEntries.length} / ${historyTotal} 条`,
+          }),
+          remaining > 0 || historyHasMore
+            ? button(
+                historyLoadingMore ? "正在加载…" : `加载更多（剩余 ${remaining} 条）`,
+                "qi-button",
+                () => void loadMoreHistory(),
+                {
+                  icon: historyLoadingMore ? null : "chevron",
+                  disabled: historyLoading || historyLoadingMore,
+                },
+              )
+            : h("span", { className: "qi-history-pagination-done", text: "已加载全部记录" }),
+        ]);
+    const headingActions = h("div", { className: "qi-history-heading-actions" }, [
+      historyManaging
+        ? button(allSelected ? "取消全选" : "全选", "qi-button", toggleSelectAllHistory, {
+            icon: "check",
+            disabled: !historyEntries.length,
+          })
+        : button("管理记录", "qi-button", () => void enterHistoryManagement(), {
+            icon: "trash",
+            title: "选择并批量删除生成记录",
+          }),
+      historyManaging
         ? button(
-            historyLoadingMore ? "正在加载…" : `加载更多（剩余 ${remaining} 条）`,
-            "qi-button",
-            () => void loadMoreHistory(),
-            {
-              icon: historyLoadingMore ? null : "chevron",
-              disabled: historyLoading || historyLoadingMore,
-            },
+            `删除所选${historySelectedIds.size ? `（${historySelectedIds.size}）` : ""}`,
+            "qi-button is-danger",
+            () => void deleteSelectedHistory(),
+            { icon: "trash", disabled: !historySelectedIds.size },
           )
-        : h("span", { className: "qi-history-pagination-done", text: "已加载全部记录" }),
+        : null,
+      historyManaging
+        ? button("退出管理", "qi-button", exitHistoryManagement)
+        : null,
+      button(
+        "刷新",
+        "qi-button",
+        () => {
+          void Promise.all([
+            refreshHistory({ reset: !historyManaging, all: historyManaging }),
+            loadPreservedUrls(),
+          ])
+            .then(() => hydrateHistoryPreviews())
+            .then(() => {
+              if (state.panelOpen && state.stage === "history") renderPanel();
+            });
+        },
+        { icon: "retry", disabled: historyLoading || historyLoadingMore },
+      ),
     ]);
     return [
       h("div", { className: "qi-history-heading" }, [
@@ -2315,16 +2691,17 @@ codexPlus.extension((ctx) => {
           h("h2", { className: "qi-section-title", text: "生成记录" }),
           h("p", {
             className: "qi-section-desc",
-            text: `共 ${historyTotal} 条；每次加载 ${HISTORY_PAGE_SIZE} 条，图片下载入口从生成完成起 24 小时内有效。`,
+            text: historyManaging
+              ? `共 ${historyTotal} 条；删除记录会同时清理任务文件夹中的本地结果，仍有效的 URL 会单独保留。`
+              : `共 ${historyTotal} 条；每次加载 ${HISTORY_PAGE_SIZE} 条，图片下载入口从生成完成起 24 小时内有效。`,
           }),
         ]),
-        button("刷新", "qi-button", () => {
-          void refreshHistory({ reset: true }).then(() => hydrateHistoryPreviews());
-        }, { icon: "retry", disabled: historyLoading || historyLoadingMore }),
+        headingActions,
       ]),
       list,
       pagination,
-    ];
+      renderPreservedUrlsSection(),
+    ].filter(Boolean);
   }
 
   function renderSteps() {
@@ -3085,7 +3462,7 @@ codexPlus.extension((ctx) => {
 
   function createDownloadUrlElement(result, index = 0, options = {}) {
     const image = result?.images?.[index];
-    const url = image?.sourceUrl || "";
+    const url = validDownloadUrl(image?.sourceUrl);
     const available = isDownloadAvailable(result) && Boolean(url);
     const compact = options.compact === true;
     const imageCount = result?.images?.length || 0;
@@ -3218,6 +3595,9 @@ codexPlus.extension((ctx) => {
         button("返回首页", "qi-button", () => {
           state.stage = "home";
           historyViewResult = null;
+          historyManaging = false;
+          historySelectedIds.clear();
+          deleteConfirmationJobIds = [];
           renderPanel();
         }, { icon: "back" }),
         h("div", { className: "qi-spacer" }),
@@ -3433,6 +3813,8 @@ codexPlus.extension((ctx) => {
       body.append(...renderResultBody());
     }
     panel.append(body, renderFooter());
+    const deleteConfirmation = renderDeleteConfirmation();
+    if (deleteConfirmation) panel.append(deleteConfirmation);
     if (historyScrollAnchor) {
       restoreHistoryScrollAnchor(historyScrollAnchor);
       ctx.setTimeout(() => restoreHistoryScrollAnchor(historyScrollAnchor), 0);
@@ -4009,6 +4391,11 @@ codexPlus.extension((ctx) => {
         }
         if (event.key === "Escape" && !imageViewer.hidden) {
           closeImageViewer();
+          return;
+        }
+        if (event.key === "Escape" && deleteConfirmationJobIds.length) {
+          event.preventDefault();
+          cancelDeleteHistory();
           return;
         }
         if (event.key === "Escape" && state.panelOpen && !activeJobId) closePanel();

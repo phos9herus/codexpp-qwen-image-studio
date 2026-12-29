@@ -235,6 +235,17 @@ function writeJson(file, value) {
   fs.renameSync(temp, file);
 }
 
+function validDownloadUrl(value) {
+  const text = String(value || "").trim();
+  if (!text) return "";
+  try {
+    const url = new URL(text);
+    return url.protocol === "https:" || url.protocol === "http:" ? text : "";
+  } catch {
+    return "";
+  }
+}
+
 function openSystemFileManager(directory, selectedPath = "") {
   return new Promise((resolve, reject) => {
     let command;
@@ -265,6 +276,7 @@ function openSystemFileManager(directory, selectedPath = "") {
 export default (ctx) => {
   const historyDir = path.join(ctx.dataDir, "results");
   const historyFile = path.join(historyDir, "history.json");
+  const preservedUrlsFile = path.join(historyDir, "preserved-urls.json");
   const resultsDir = path.resolve(ctx.__testResultsRoot || resolveConfiguredResultsRoot());
   const activeJobs = new Map();
   const preparedRequests = new Map();
@@ -534,6 +546,54 @@ export default (ctx) => {
   function downloadExpiryFor(result) {
     const createdAt = Date.parse(result?.createdAt || "");
     return Number.isFinite(createdAt) ? createdAt + RESULT_DOWNLOAD_TTL_MS : 0;
+  }
+
+  function removeTaskDirectory(root, jobId) {
+    const name = path.basename(String(jobId || ""));
+    const rootPath = path.resolve(root);
+    const target = path.resolve(rootPath, name);
+    const rootPrefix = `${rootPath}${path.sep}`;
+    if (
+      !name ||
+      name !== String(jobId) ||
+      target === rootPath ||
+      !target.startsWith(rootPrefix)
+    ) {
+      return false;
+    }
+    if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
+    return true;
+  }
+
+  function removeRecordFiles(jobId) {
+    removeTaskDirectory(resultsDir, jobId);
+    removeTaskDirectory(historyDir, jobId);
+  }
+
+  function archivedUrlsFor(record, expiresAt, now = Date.now()) {
+    if (!expiresAt || expiresAt <= now) return null;
+    const images = (record.images || [])
+      .map((image, position) => ({
+        index: Number.isInteger(Number(image?.index)) ? Number(image.index) : position,
+        sourceUrl: validDownloadUrl(image?.sourceUrl),
+      }))
+      .filter((image) => image.sourceUrl);
+    if (!images.length) return null;
+    return {
+      jobId: record.jobId,
+      createdAt: record.createdAt || "",
+      completedAt: record.completedAt || "",
+      downloadExpiresAt: new Date(expiresAt).toISOString(),
+      images,
+    };
+  }
+
+  function publicPreservedUrl(entry) {
+    const expiresAt = Date.parse(entry?.downloadExpiresAt || "");
+    return {
+      ...entry,
+      downloadAvailable: Boolean(Number.isFinite(expiresAt) && Date.now() < expiresAt),
+    };
   }
 
   function ensureResultFile(item, image) {
@@ -821,6 +881,64 @@ export default (ctx) => {
         dataUrl: image.dataUrl,
         fileName: image.fileName,
         expiresAt: downloadExpiryFor(image.item),
+      };
+    },
+
+    deleteHistory({ jobIds = [] } = {}) {
+      const requestedIds = [
+        ...new Set(
+          (Array.isArray(jobIds) ? jobIds : [])
+            .map((jobId) => safeText(jobId, 80))
+            .filter(Boolean),
+        ),
+      ];
+      if (!requestedIds.length) throw new Error("请选择要删除的生成记录");
+
+      const history = readHistory(historyFile);
+      const records = new Map(history.map((item) => [item?.jobId, item]));
+      const deletableIds = requestedIds.filter(
+        (jobId) => records.has(jobId) && !activeJobs.has(jobId),
+      );
+      if (!deletableIds.length) throw new Error("所选生成记录不存在或仍在生成中");
+
+      const now = Date.now();
+      const preserved = readHistory(preservedUrlsFile);
+      const preservedByJob = new Map(preserved.map((item) => [item?.jobId, item]));
+      let preservedUrlCount = 0;
+      for (const jobId of deletableIds) {
+        const record = records.get(jobId);
+        const archived = archivedUrlsFor(record, downloadExpiryFor(record), now);
+        if (archived) {
+          preservedByJob.set(jobId, archived);
+          preservedUrlCount += 1;
+        } else {
+          preservedByJob.delete(jobId);
+        }
+      }
+
+      for (const jobId of deletableIds) removeRecordFiles(jobId);
+      writeJson(
+        preservedUrlsFile,
+        [...preservedByJob.values()].slice(0, 2000),
+      );
+      const deletableSet = new Set(deletableIds);
+      const remaining = history.filter((item) => !deletableSet.has(item?.jobId));
+      writeJson(historyFile, remaining);
+      return {
+        deletedIds: deletableIds,
+        deletedCount: deletableIds.length,
+        skippedIds: requestedIds.filter((jobId) => !deletableSet.has(jobId)),
+        preservedUrlCount,
+        remainingCount: remaining.length,
+      };
+    },
+
+    getPreservedUrls() {
+      const items = readHistory(preservedUrlsFile).map(publicPreservedUrl);
+      return {
+        items,
+        total: items.length,
+        available: items.filter((item) => item.downloadAvailable).length,
       };
     },
 
