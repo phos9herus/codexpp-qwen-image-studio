@@ -17,6 +17,21 @@ codexPlus.extension((ctx) => {
   ];
   const MODELS = [
     {
+      id: "qwen-image-3.5",
+      family: "3.5",
+      name: "3.5",
+      badge: "默认",
+      description: "生编一体，支持最多 10 张参考图、透明 PNG 与持续编辑",
+      maxImages: 10,
+      negativePrompt: false,
+      promptExtendMode: true,
+      defaultPromptExtendMode: "agent",
+      agentInEdit: true,
+      thinking: true,
+      forceRgba: true,
+      consistentEdit: true,
+    },
+    {
       id: "qwen-image-3.0-pro",
       family: "3.0",
       name: "3.0 Pro",
@@ -42,7 +57,7 @@ codexPlus.extension((ctx) => {
       id: "qwen-image-2.1-pro",
       family: "2.1",
       name: "2.1 Pro",
-      badge: "推荐",
+      badge: "均衡",
       description: "质量、速度与成本均衡，最多 10 张参考图",
       maxImages: 10,
       negativePrompt: false,
@@ -86,16 +101,18 @@ codexPlus.extension((ctx) => {
   const DEFAULT_PREFERENCES = {
     stage: "select",
     step: 0,
-    modelId: "qwen-image-2.1-pro",
+    modelId: "qwen-image-3.5",
     mode: "text-to-image",
     sizePreset: "auto",
     customWidth: 1024,
     customHeight: 1024,
     n: 1,
     promptExtend: true,
-    promptExtendMode: "direct",
+    promptExtendMode: "agent",
     enableThinking: false,
     negativePrompt: "",
+    forceRgba: false,
+    consistentEdit: false,
     seed: "",
     watermark: false,
     prompt: "",
@@ -171,6 +188,9 @@ codexPlus.extension((ctx) => {
     endpointValid: true,
     endpointError: "",
     region: "cn-beijing",
+    endpointClass: "legacy",
+    requestLimitBytes: 16 * 1024 * 1024,
+    thresholdBytes: 15 * 1024 * 1024,
   };
   let detachedDraftNotice = Boolean(savedDraft?.hadReferences);
   const panel = owned(document.createElement("section"));
@@ -320,20 +340,30 @@ codexPlus.extension((ctx) => {
   }
 
   function currentModel() {
-    return MODELS.find((model) => model.id === state.modelId) || MODELS[2];
+    return (
+      MODELS.find((model) => model.id === state.modelId) ||
+      MODELS.find((model) => model.id === DEFAULT_PREFERENCES.modelId) ||
+      MODELS[0]
+    );
   }
 
   function normalizeState() {
-    const model = currentModel();
     if (!MODELS.some((item) => item.id === state.modelId)) state.modelId = DEFAULT_PREFERENCES.modelId;
+    const model = currentModel();
     if (!["home", "history", "select", "summary", "result"].includes(state.stage)) state.stage = "home";
     state.step = Math.max(0, Math.min(2, Number(state.step) || 0));
     if (!["text-to-image", "image-edit"].includes(state.mode)) state.mode = "text-to-image";
     if (state.references.length > model.maxImages) state.references = state.references.slice(0, model.maxImages);
+    if (!["direct", "agent"].includes(state.promptExtendMode)) {
+      state.promptExtendMode = model.defaultPromptExtendMode || "direct";
+    }
     if (!model.promptExtendMode) state.promptExtendMode = "direct";
-    if (state.mode !== "text-to-image") state.promptExtendMode = "direct";
+    if (state.mode !== "text-to-image" && !model.agentInEdit) state.promptExtendMode = "direct";
     if (!model.thinking) state.enableThinking = false;
     if (!model.negativePrompt) state.negativePrompt = "";
+    if (!model.forceRgba) state.forceRgba = false;
+    if (!model.consistentEdit || state.mode !== "image-edit") state.consistentEdit = false;
+    if (state.forceRgba) state.consistentEdit = false;
     state.n = Math.max(1, Math.min(6, Number.parseInt(state.n, 10) || 1));
     if (!PAGE_SIZE_PRESETS.some((item) => item.value === state.sizePreset)) state.sizePreset = "auto";
     state.customWidth = Math.max(256, Math.min(4096, Number.parseInt(state.customWidth, 10) || 1024));
@@ -354,6 +384,8 @@ codexPlus.extension((ctx) => {
       promptExtendMode: state.promptExtendMode,
       enableThinking: model.thinking ? state.enableThinking : false,
       negativePrompt: model.negativePrompt ? state.negativePrompt : "",
+      forceRgba: model.forceRgba ? state.forceRgba : false,
+      consistentEdit: model.consistentEdit ? state.consistentEdit : false,
       seed: state.seed,
       watermark: state.watermark,
       prompt: state.prompt,
@@ -643,6 +675,8 @@ codexPlus.extension((ctx) => {
       .qi-ref-tile, .qi-add-tile { position:relative; width:78px; height:78px; flex:0 0 auto; border-radius:11px; }
       .qi-ref-tile { overflow:hidden; border:1px solid var(--qi-border); background:var(--qi-subtle); }
       .qi-ref-tile img { width:100%; height:100%; object-fit:cover; display:block; }
+      .qi-ref-fallback { width:100%; height:100%; display:grid; place-items:center; color:var(--qi-muted); }
+      .qi-ref-fallback svg { width:30px; height:30px; }
       .qi-ref-index { position:absolute; left:5px; top:5px; min-width:22px; padding:2px 5px; border-radius:6px; color:#fff; background:rgba(0,0,0,.66); font-size:10px; text-align:center; backdrop-filter:blur(6px); }
       .qi-ref-actions { position:absolute; right:4px; top:4px; display:flex; gap:3px; }
       .qi-ref-actions button { width:20px; height:20px; display:grid; place-items:center; padding:0; border:0; border-radius:6px; color:#fff; background:rgba(0,0,0,.62); backdrop-filter:blur(6px); }
@@ -1066,12 +1100,22 @@ codexPlus.extension((ctx) => {
     state.customHeight = draft.customHeight || 1024;
     state.n = draft.n || 1;
     state.promptExtend = draft.promptExtend !== false;
-    state.promptExtendMode = draft.promptExtendMode || "direct";
+    state.promptExtendMode =
+      draft.promptExtendMode ||
+      MODELS.find((model) => model.id === draft.modelId)?.defaultPromptExtendMode ||
+      "direct";
     state.enableThinking = draft.enableThinking === true;
     state.negativePrompt = draft.negativePrompt || "";
+    state.forceRgba = draft.forceRgba === true;
+    state.consistentEdit = draft.consistentEdit === true;
     state.seed = draft.seed || "";
     state.watermark = draft.watermark === true;
     state.prompt = draft.prompt || "";
+    for (const reference of state.references) {
+      if (String(reference?.previewUrl || "").startsWith("blob:")) {
+        URL.revokeObjectURL(reference.previewUrl);
+      }
+    }
     state.references = Array.isArray(draft.references)
       ? draft.references.map((reference) => ({ ...reference }))
       : [];
@@ -1156,7 +1200,16 @@ codexPlus.extension((ctx) => {
     ];
     if (draft.promptExtend) chips.push(`改写：${draft.promptExtendMode === "agent" ? "Agent" : "Direct"}`);
     if (draft.enableThinking) chips.push("思考模式");
+    if (draft.forceRgba) chips.push("透明 PNG");
+    if (draft.consistentEdit) chips.push("持续编辑");
     if (draft.watermark) chips.push("水印");
+    if (draft.mode === "image-edit" && entry.summary?.transport) {
+      chips.push(
+        entry.summary.transport === "temporary-file-service"
+          ? "临时文件回退"
+          : "直接内联",
+      );
+    }
     const direct = button("直接生成", "qi-button is-primary", () => void generatePreparedDraft(entry), {
       icon: "spark",
     });
@@ -2733,7 +2786,7 @@ codexPlus.extension((ctx) => {
   }
 
   function renderModelStep() {
-    const groups = ["3.0", "2.1", "2.0"];
+    const groups = ["3.5", "3.0", "2.1", "2.0"];
     const content = h("div", { className: "qi-model-groups" });
     for (const family of groups) {
       const models = MODELS.filter((model) => model.family === family);
@@ -2753,12 +2806,15 @@ codexPlus.extension((ctx) => {
             h("div", { className: "qi-choice-desc", text: model.description }),
             h("div", {
               className: "qi-choice-meta",
-              text: `参考图上限 ${model.maxImages} 张 · ${model.negativePrompt ? "支持反向提示词" : "不支持反向提示词"}`,
+              text: `参考图上限 ${model.maxImages} 张 · ${model.negativePrompt ? "支持反向提示词" : "不支持反向提示词"}${
+                model.forceRgba ? " · 透明 PNG / 持续编辑" : ""
+              }`,
             }),
           ],
         );
         choice.addEventListener("click", () => {
           state.modelId = model.id;
+          state.promptExtendMode = model.defaultPromptExtendMode || "direct";
           normalizeState();
           persistDraft();
           renderPanel();
@@ -2982,9 +3038,12 @@ codexPlus.extension((ctx) => {
           const agent = h("button", {
             type: "button",
             className: state.promptExtendMode === "agent" ? "is-selected" : "",
-            text: "Agent · 仅文生图",
-            disabled: state.mode !== "text-to-image",
-            title: state.mode !== "text-to-image" ? "图像编辑模式不支持 Agent 改写" : "使用智能体提示词增强",
+            text: model.agentInEdit ? "Agent · 智能体增强" : "Agent · 仅文生图",
+            disabled: state.mode !== "text-to-image" && !model.agentInEdit,
+            title:
+              state.mode !== "text-to-image" && !model.agentInEdit
+                ? "当前模型的图像编辑模式不支持 Agent 改写"
+                : "使用智能体提示词增强",
           });
           agent.addEventListener("click", () => {
             state.promptExtendMode = "agent";
@@ -3000,7 +3059,9 @@ codexPlus.extension((ctx) => {
           modeControl,
           h("span", {
             className: "qi-help",
-            text: "Agent 模式只支持文生图；图像编辑会自动使用 Direct。",
+            text: model.agentInEdit
+              ? "Agent 同时支持文生图和图像编辑；复杂指令可优先使用，严格遵循时也可改用 Direct。"
+              : "旧版模型的 Agent 仅支持文生图；图像编辑会自动使用 Direct。",
           }),
         ]),
       );
@@ -3021,12 +3082,44 @@ codexPlus.extension((ctx) => {
       );
     }
 
+    if (model.forceRgba) {
+      blocks.push(
+        makeToggle(
+          "透明背景 PNG（RGBA）",
+          "强制模型返回带 Alpha 通道的 PNG；请在提示词中说明哪些区域应透明。此选项与持续编辑互斥。",
+          state.forceRgba,
+          () => {
+            state.forceRgba = !state.forceRgba;
+            if (state.forceRgba) state.consistentEdit = false;
+            persistDraft();
+            renderPanel();
+          },
+        ),
+      );
+    }
+
+    if (model.consistentEdit && state.mode === "image-edit") {
+      blocks.push(
+        makeToggle(
+          "持续编辑",
+          "尽量保留未指定修改的区域；至少需要一张不含透明通道的 RGB 参考图，且不能与透明背景 PNG 同时开启。",
+          state.consistentEdit,
+          () => {
+            state.consistentEdit = !state.consistentEdit;
+            if (state.consistentEdit) state.forceRgba = false;
+            persistDraft();
+            renderPanel();
+          },
+        ),
+      );
+    }
+
     if (model.negativePrompt) {
       blocks.push(
         h("label", { className: "qi-field" }, [
           h("span", { className: "qi-label", text: "反向提示词（可选）" }),
           negativeInput,
-          h("span", { className: "qi-help", text: "仅 Qwen-Image 2.0 / 3.0 支持；2.1 请把限制写入正向提示词。" }),
+          h("span", { className: "qi-help", text: "仅 Qwen-Image 2.0 / 3.0 支持；2.1 / 3.5 请把限制写入正向提示词。" }),
         ]),
       );
     }
@@ -3090,13 +3183,19 @@ codexPlus.extension((ctx) => {
       actions.append(right);
     }
     const remove = buttonIcon("close", "移除参考图", "", () => {
-      state.references.splice(index, 1);
+      const [removed] = state.references.splice(index, 1);
+      if (String(removed?.previewUrl || "").startsWith("blob:")) {
+        URL.revokeObjectURL(removed.previewUrl);
+      }
       persistDraft();
       renderPanel();
     });
     actions.append(remove);
+    const previewSource = reference.previewUrl || reference.dataUrl || "";
     return h("div", { className: "qi-ref-tile", title: reference.name }, [
-      h("img", { attrs: { src: reference.dataUrl, alt: reference.name } }),
+      previewSource
+        ? h("img", { attrs: { src: previewSource, alt: reference.name } })
+        : h("div", { className: "qi-ref-fallback" }, [icon("image")]),
       h("span", { className: "qi-ref-index", text: `图${index + 1}` }),
       actions,
     ]);
@@ -3138,7 +3237,35 @@ codexPlus.extension((ctx) => {
         const raw = String(reader.result);
         const comma = raw.indexOf(",");
         const base64 = comma >= 0 ? raw.slice(comma + 1) : raw;
-        resolve({ name: file.name, size: file.size, type: mime, dataUrl: `data:${mime};base64,${base64}` });
+        const dataUrl = `data:${mime};base64,${base64}`;
+        const previewUrl = URL.createObjectURL(file);
+        ctx.backend
+          .call(
+            "stageLocalReference",
+            {
+              name: file.name,
+              size: file.size,
+              type: mime,
+              dataUrl,
+            },
+            { timeout: 24000 },
+          )
+          .then((staged) => {
+            resolve({
+              referenceId: staged.referenceId,
+              kind: staged.kind,
+              name: staged.name || file.name,
+              size: staged.size || file.size,
+              bytes: staged.bytes || file.size,
+              type: staged.type || mime,
+              mime: staged.mime || mime,
+              previewUrl,
+            });
+          })
+          .catch((error) => {
+            URL.revokeObjectURL(previewUrl);
+            reject(error);
+          });
       };
       reader.readAsDataURL(file);
     });
@@ -3192,8 +3319,87 @@ codexPlus.extension((ctx) => {
     input.click();
   }
 
+  function previewEffectiveParameters() {
+    const model = currentModel();
+    const parameters = {
+      n: Math.max(1, Math.min(6, Number.parseInt(state.n, 10) || 1)),
+      prompt_extend: state.promptExtend !== false,
+      watermark: state.watermark === true,
+    };
+    const size = sizeValue();
+    if (size && size !== "auto") parameters.size = size;
+    if (model.negativePrompt && String(state.negativePrompt || "").trim()) {
+      parameters.negative_prompt = String(state.negativePrompt).trim();
+    }
+    if (model.promptExtendMode) {
+      const requestedMode =
+        state.promptExtendMode ?? model.defaultPromptExtendMode ?? "direct";
+      parameters.prompt_extend_mode = requestedMode === "agent" ? "agent" : "direct";
+    }
+    if (model.forceRgba && state.forceRgba === true) parameters.force_rgba = true;
+    if (
+      model.consistentEdit &&
+      state.mode === "image-edit" &&
+      state.consistentEdit === true
+    ) {
+      parameters.consistent_edit = true;
+    }
+    if (model.thinking && parameters.prompt_extend) {
+      parameters.enable_thinking = state.enableThinking === true;
+    }
+    if (String(state.seed || "").trim()) parameters.seed = Number(state.seed);
+    return parameters;
+  }
+
+  function estimateTransportPlan() {
+    const thresholdBytes = Number(connection.thresholdBytes) || 15 * 1024 * 1024;
+    const references = state.mode === "image-edit" ? state.references : [];
+    const body = {
+      model: state.modelId,
+      input: {
+        messages: [
+          {
+            role: "user",
+            content: [
+              ...references.map(() => ({ image: "" })),
+              { text: String(state.prompt || "").trim() },
+            ],
+          },
+        ],
+      },
+      parameters: previewEffectiveParameters(),
+    };
+    let inlineBodyBytes = new TextEncoder().encode(JSON.stringify(body)).length;
+    for (const reference of references) {
+      if (reference.referenceId || reference.kind === "localFile" || reference.kind === "staged") {
+        const prefix = `data:${reference.type || reference.mime || "image/png"};base64,`;
+        inlineBodyBytes +=
+          new TextEncoder().encode(prefix).length +
+          4 * Math.ceil(Number(reference.size || reference.bytes || 0) / 3);
+      } else {
+        inlineBodyBytes +=
+          new TextEncoder().encode(JSON.stringify(String(reference.dataUrl || ""))).length - 2;
+      }
+    }
+    const useTemporaryFiles =
+      state.mode === "image-edit" &&
+      inlineBodyBytes > thresholdBytes &&
+      references.length > 0;
+    return {
+      transport: useTemporaryFiles ? "temporary-file-service" : "inline",
+      inlineBodyBytes,
+      thresholdBytes,
+      uploadCount: useTemporaryFiles ? references.length : 0,
+    };
+  }
+
+  function formatTransportBytes(bytes) {
+    return `${(Number(bytes || 0) / 1048576).toFixed(2)} MiB`;
+  }
+
   function renderSummaryBody() {
     const model = currentModel();
+    const transportPlan = estimateTransportPlan();
     const summary = h("div", { className: "qi-summary" }, [
       summaryRow("模型", model.name, 0, model.id),
       summaryRow("功能", modeLabel(), 1, state.mode === "image-edit" ? `最多 ${model.maxImages} 张参考图` : "不传参考图"),
@@ -3208,6 +3414,26 @@ codexPlus.extension((ctx) => {
           state.enableThinking ? "开启" : "关闭",
           2,
           state.promptExtend ? "增强推理会增加耗时" : "未开启改写时不生效",
+        ),
+      );
+    }
+    if (model.forceRgba) {
+      summary.append(
+        summaryRow(
+          "透明背景 PNG",
+          state.forceRgba ? "开启" : "关闭",
+          2,
+          state.forceRgba ? "强制返回 RGBA PNG" : "使用模型常规输出格式",
+        ),
+      );
+    }
+    if (model.consistentEdit && state.mode === "image-edit") {
+      summary.append(
+        summaryRow(
+          "持续编辑",
+          state.consistentEdit ? "开启" : "关闭",
+          2,
+          state.consistentEdit ? "尽量保留未修改区域" : "使用标准编辑方式",
         ),
       );
     }
@@ -3246,6 +3472,24 @@ codexPlus.extension((ctx) => {
         ]),
       );
     }
+    summary.append(
+      summaryRow(
+        "参考图提交方式",
+        transportPlan.transport === "temporary-file-service"
+          ? `超过 ${formatTransportBytes(transportPlan.thresholdBytes)}：自动使用百炼临时文件（${transportPlan.uploadCount} 张）`
+          : `不超过 ${formatTransportBytes(transportPlan.thresholdBytes)}：直接内联`,
+        2,
+        transportPlan.transport === "temporary-file-service"
+          ? "仅在确认生成后上传，模型绑定 48 小时"
+          : "延迟更低，不调用临时文件服务",
+      ),
+      summaryRow(
+        "预计请求体",
+        formatTransportBytes(transportPlan.inlineBodyBytes),
+        2,
+        `当前 Endpoint：${connection.endpointClass === "workspace" ? "业务空间专属域名" : connection.endpointClass === "custom" ? "自定义地址（保守阈值）" : "普通 DashScope 域名"}`,
+      ),
+    );
 
     const prompt = h("textarea", {
       className: "qi-textarea",
@@ -3566,6 +3810,9 @@ codexPlus.extension((ctx) => {
       );
     });
     const model = MODELS.find((item) => item.id === result.modelId);
+    const resultFeatures = [];
+    if (result.parameters?.force_rgba) resultFeatures.push("透明 PNG");
+    if (result.parameters?.consistent_edit) resultFeatures.push("持续编辑");
     return [
       h("h2", { className: "qi-section-title", text: "生成完成" }),
       h("p", {
@@ -3577,7 +3824,9 @@ codexPlus.extension((ctx) => {
       h("div", { className: "qi-result-summary" }, [
         h("strong", { text: `${model?.name || result.modelId} · ${result.elapsedMs ? `${(result.elapsedMs / 1000).toFixed(1)} 秒` : "已完成"}` }),
         h("span", {
-          text: `${historyModeLabel(result)} · ${result.images?.length || 0} 张图片${result.referenceCount ? ` · ${result.referenceCount} 张参考图` : ""}`,
+          text: `${historyModeLabel(result)} · ${result.images?.length || 0} 张图片${result.referenceCount ? ` · ${result.referenceCount} 张参考图` : ""}${
+            resultFeatures.length ? ` · ${resultFeatures.join(" / ")}` : ""
+          }`,
         }),
       ]),
     ];
@@ -3831,6 +4080,8 @@ codexPlus.extension((ctx) => {
       promptExtendMode: state.promptExtendMode,
       enableThinking: state.enableThinking,
       negativePrompt: state.negativePrompt,
+      forceRgba: state.forceRgba,
+      consistentEdit: state.consistentEdit,
       seed: state.seed,
       watermark: state.watermark,
     };
@@ -3857,14 +4108,26 @@ codexPlus.extension((ctx) => {
         mode: state.mode,
         prompt: state.prompt,
         parameters: requestParameters(),
-        references: state.references.map((reference) => ({ name: reference.name, dataUrl: reference.dataUrl })),
+        references: state.references.map((reference) => ({
+          referenceId: reference.referenceId || "",
+          kind: reference.kind,
+          name: reference.name,
+          size: reference.size || reference.bytes || 0,
+          bytes: reference.bytes || reference.size || 0,
+          type: reference.type || reference.mime || "",
+          mime: reference.type || reference.mime || "",
+          dataUrl: reference.referenceId ? "" : reference.dataUrl || "",
+        })),
       });
       const reserved = pendingGenerationMeta || anchor;
       activeJobId = response.jobId;
       activeGenerationMeta = { ...reserved, jobId: response.jobId };
       pendingGenerationMeta = null;
       launchPending = false;
-      generationStatus = "请求已提交，正在调用 DashScope…";
+      generationStatus =
+        response.transport === "temporary-file-service"
+          ? `请求体超过阈值，正在上传 ${response.uploadCount || 0} 张参考图…`
+          : "请求体未超过阈值，正在直接调用 DashScope…";
       if (state.panelOpen && activeConversationKey === activeGenerationMeta.conversationKey) renderPanel();
     } catch (error) {
       const failedMeta = pendingGenerationMeta || anchor;
@@ -3905,8 +4168,10 @@ codexPlus.extension((ctx) => {
     const belongsToActiveConversation = activeConversationKey === meta.conversationKey;
     if (update.status === "queued") {
       generationStatus = "请求已排队…";
+    } else if (update.status === "uploading") {
+      generationStatus = update.stage || "正在上传参考图到百炼临时存储…";
     } else if (update.status === "requesting") {
-      generationStatus = "正在调用 DashScope 同步接口…";
+      generationStatus = update.stage || "正在调用 DashScope 同步接口…";
     } else if (update.status === "downloading") {
       generationStatus = update.total
         ? `正在保存结果 ${update.completed || 0}/${update.total}…`
@@ -3964,6 +4229,11 @@ codexPlus.extension((ctx) => {
         resultDetailBackStage = "home";
         state.stage = "result";
         state.prompt = "";
+        for (const reference of state.references) {
+          if (String(reference?.previewUrl || "").startsWith("blob:")) {
+            URL.revokeObjectURL(reference.previewUrl);
+          }
+        }
         state.references = [];
         detachedDraftNotice = false;
         persistDraft();

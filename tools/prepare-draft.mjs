@@ -31,10 +31,14 @@ function referenceToDataUrl(reference, index) {
   if (stat.size > 10 * 1024 * 1024) {
     throw new Error(`参考图 ${index + 1} 超过 10 MB 限制`);
   }
-  const buffer = fs.readFileSync(filePath);
   return {
+    kind: "localFile",
     name: path.basename(filePath),
-    dataUrl: `data:${mime};base64,${buffer.toString("base64")}`,
+    size: stat.size,
+    bytes: stat.size,
+    type: mime,
+    mime,
+    path: path.resolve(filePath),
   };
 }
 

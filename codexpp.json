@@ -4,8 +4,8 @@
     "codexpp": 1
   },
   "name": "Qwen Image Studio",
-  "version": "1.0.34",
-  "description": "在 Codex 输入框的“+”菜单中按步骤配置 Qwen-Image 模型、生成功能与参数，管理参考图并通过 DashScope 生成或编辑图像，同时在本地创建可下载的黑白蒙版。",
+  "version": "1.0.36",
+  "description": "在 Codex 输入框“+”菜单中按步骤配置 Qwen-Image 模型、生成与图像编辑，管理参考图并通过 DashScope 生成图片及本地蒙版；默认使用 qwen-image-3.5，支持透明 PNG 与持续编辑；多参考图请求体按 Endpoint 阈值自动选择直接内联或百炼临时文件服务。",
   "renderer": [
     "renderer.js"
   ],
@@ -108,11 +108,14 @@
   "author": "Codex++",
   "keywords": [
     "Qwen Image",
+    "Qwen Image 3.5",
     "DashScope",
     "文生图",
     "图像编辑",
     "阿里云百炼",
-    "参考图"
+    "参考图",
+    "透明 PNG",
+    "持续编辑"
   ],
   "preview": "assets/preview.png",
   "screenshots": [
@@ -121,7 +124,7 @@
   "tools": [
     {
       "name": "prepare_draft",
-      "description": "当用户用自然语言要求生成或编辑图片，并且希望由 AI 代填 Qwen Image 模型、功能、提示词或生成参数时调用。调用前必须随机生成 requestKey：固定 32 位小写十六进制字符串，可使用去掉连字符的 UUIDv4。新请求、任何参数或参考图变化都必须生成新 key；同一请求解析失败后重试时必须复用原 key。此工具只准备并校验草稿，不直接发起计费生成；它会显示确认消息框，由用户选择直接生成或查看并修改。若用户只要求查询生成记录，不要调用此工具。引用本地参考图时，references 必须是绝对文件路径或图片 Data URL。",
+      "description": "当用户用自然语言要求生成或编辑图片，并且希望由 AI 代填 Qwen Image 模型、功能、提示词或生成参数时调用。调用前必须随机生成 requestKey：固定 32 位小写十六进制字符串，可使用去掉连字符的 UUIDv4。新请求、任何参数或参考图变化都必须生成新 key；同一请求解析失败后重试时必须复用原 key。此工具只准备并校验草稿，不直接发起计费生成；它会显示确认消息框，由用户选择直接生成或查看并修改。未指定模型时默认 qwen-image-3.5。若用户只要求查询生成记录，不要调用此工具。引用本地参考图时，references 必须是绝对文件路径或图片 Data URL。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -135,6 +138,7 @@
           "modelId": {
             "type": "string",
             "enum": [
+              "qwen-image-3.5",
               "qwen-image-3.0-pro",
               "qwen-image-3.0",
               "qwen-image-2.1-pro",
@@ -142,7 +146,7 @@
               "qwen-image-2.0-pro",
               "qwen-image-2.0"
             ],
-            "description": "Qwen Image 模型 ID。未指定时默认 qwen-image-2.1-pro。"
+            "description": "Qwen Image 模型 ID。未指定时默认 qwen-image-3.5。"
           },
           "mode": {
             "type": "string",
@@ -196,7 +200,7 @@
               "direct",
               "agent"
             ],
-            "description": "提示词改写模式。agent 仅支持具备该能力的模型和文生图。"
+            "description": "提示词改写模式。agent 是智能体式增强；qwen-image-3.5 同时支持文生图和图像编辑，3.0 / 2.1 仅支持文生图。qwen-image-3.5 未指定时默认 agent。"
           },
           "enableThinking": {
             "type": "boolean",
@@ -204,7 +208,15 @@
           },
           "negativePrompt": {
             "type": "string",
-            "description": "反向提示词；仅 Qwen Image 2.0 / 3.0 支持。"
+            "description": "反向提示词；仅 Qwen Image 2.0 / 3.0 支持，2.1 / 3.5 不支持。"
+          },
+          "forceRgba": {
+            "type": "boolean",
+            "description": "强制输出带 Alpha 通道的 RGBA PNG；仅 qwen-image-3.5 支持，与 consistentEdit 互斥。开启时应在提示词中明确说明透明区域。"
+          },
+          "consistentEdit": {
+            "type": "boolean",
+            "description": "持续编辑并尽量保留未指定修改的区域；仅 qwen-image-3.5 图像编辑支持，需要至少一张不含透明通道的 RGB 参考图，与 forceRgba 互斥。"
           },
           "seed": {
             "type": "integer",
